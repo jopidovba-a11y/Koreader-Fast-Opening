@@ -70,7 +70,7 @@ This package is intended for standard **ARM64** Android devices. It is not speci
 1. Download the Kobo ZIP package from the [Releases](../../releases) page.
 2. Connect your Kobo to your computer using USB.
 3. Open the Kobo storage and navigate to the `.adds` directory.
-4. If you already have a KOReader installation in `.adds/koreader`, close KOReader and remove that folder before proceeding. This is only the program folder; do not delete `.adds/nm` or your other Kobo files.
+4. If you already have a KOReader installation in `.adds/koreader`, close Koreader and remove that folder before proceeding. This is only the program folder; do not delete `.adds/nm` or your other Kobo files.
 5. Extract the contents of the downloaded ZIP into `.adds`. The resulting directory structure must be:
 
    ```text
@@ -102,7 +102,7 @@ The changes are split into three patches, one per repository:
 
 1. `01-crengine.patch` — crengine (EPUB importer, progressive loading, partial render).
 2. `02-koreader-base.patch` — koreader-base (Lua bindings).
-3. `03-koreader.patch` — KOReader frontend (prefetching, popup fix, cache policy).
+3. `03-koreader.patch` — Koreader frontend (prefetching, popup fix, cache policy).
 
 Apply each patch to the matching repository at the commits listed above, then build Koreader as usual.
 
@@ -120,4 +120,4 @@ In `readerrolling.lua`:
 
 ## License
 
-KOReader and crengine are licensed under **AGPL-3.0**. These patches are derivative works and are released under the same license.
+Koreader and crengine are licensed under **AGPL-3.0**. These patches are derivative works and are released under the same license.
