@@ -1,4 +1,4 @@
-# KOReader Fast Book Opening
+# Koreader Fast Book Opening
 
 Open large EPUB books in KOReader almost instantly by importing only the first chapters initially and progressively loading more content as you read.
 
