@@ -1,0 +1,128 @@
+diff --git a/cre.cpp b/cre.cpp
+index 6a6ac000..8477a1ab 100644
+--- a/cre.cpp
++++ b/cre.cpp
+@@ -695,13 +695,20 @@ static int loadDocument(lua_State *L) {
+ 		only_metadata = lua_toboolean(L, 3);
+ 	}
+ 
+-	doc->text_view->LoadDocument(file_name, only_metadata);
++	int initial_spine_items = (int)luaL_optint(L, 4, 0);
++	if (initial_spine_items < 0)
++		initial_spine_items = 0;
++    bool use_fast_epub_cache_key = lua_toboolean(L, 5);
++	bool was_partial_loaded = false;
++	bool load_succeeded = doc->text_view->LoadDocument(file_name, only_metadata,
++			initial_spine_items, use_fast_epub_cache_key, &was_partial_loaded);
+ 	doc->dom_doc = doc->text_view->getDocument();
+ 
+-	bool loaded = false;
+-	if (doc->dom_doc) { loaded = true ;}
++	bool loaded = load_succeeded && doc->dom_doc != NULL;
+ 	lua_pushboolean(L, loaded);
+-	return 1;
++	lua_pushboolean(L, was_partial_loaded);
++	lua_pushboolean(L, load_succeeded);
++	return 3;
+ }
+ 
+ static int renderDocument(lua_State *L) {
+@@ -1718,8 +1725,28 @@ static int gotoPos(lua_State *L) {
+ static int gotoXPointer(lua_State *L) {
+ 	CreDocument *doc = (CreDocument*) luaL_checkudata(L, 1, "credocument");
+ 	const char *xpointer_str = luaL_checkstring(L, 2);
++	lString32 xpointer(xpointer_str);
++
++	// A legacy/opaque XPointer may not contain the stable DocFragment marker
++	// used by progressive EPUB loading. Never silently restore it into a
++	// partial DOM: materialize the rest of the document as a correctness-first
++	// fallback before resolving the position.
++	if (doc->text_view->hasUnloadedEpubFragments()) {
++		if (!doc->text_view->loadEpubFragmentsForXPointer(xpointer))
++			doc->text_view->loadAllEpubFragments();
++	}
+ 
+-	ldomXPointer xp = doc->dom_doc->createXPointer(lString32(xpointer_str));
++	if (!doc->dom_doc)
++		return 0;
++	ldomXPointer xp = doc->dom_doc->createXPointer(xpointer);
++	if (xp.isNull() && doc->text_view->hasUnloadedEpubFragments()) {
++		// The marker might be absent or an older XPointer layout may not map to
++		// our placeholders. Retry once against a complete DOM.
++		doc->text_view->loadAllEpubFragments();
++		xp = doc->dom_doc->createXPointer(xpointer);
++	}
++	if (xp.isNull())
++		return 0;
+ 
+ 	doc->text_view->goToBookmark(xp);
+ 	/* CREngine does not call checkPos() immediately after goToBookmark,
+@@ -4160,11 +4187,54 @@ static int isXPointerInDocument(lua_State *L) {
+     const char *xpointer_str = luaL_checkstring(L, 2);
+ 
+     ldomXPointer xp = doc->dom_doc->createXPointer(lString32(xpointer_str));
+-    bool found = !xp.isNull();
++    bool found = !xp.isNull() || doc->text_view->isEpubProgressiveXPointer(lString32(xpointer_str));
+     lua_pushboolean(L, found);
+     return 1;
+ }
+ 
++static int hasMoreEpubFragments(lua_State *L) {
++    CreDocument *doc = (CreDocument*) luaL_checkudata(L, 1, "credocument");
++    lua_pushboolean(L, doc->text_view && doc->text_view->hasMoreEpubFragments());
++    return 1;
++}
++
++static int hasUnloadedEpubFragments(lua_State *L) {
++    CreDocument *doc = (CreDocument*) luaL_checkudata(L, 1, "credocument");
++    lua_pushboolean(L, doc->text_view && doc->text_view->hasUnloadedEpubFragments());
++    return 1;
++}
++
++static int loadNextEpubFragment(lua_State *L) {
++    CreDocument *doc = (CreDocument*) luaL_checkudata(L, 1, "credocument");
++    bool loaded = doc->text_view && doc->text_view->loadNextEpubFragment();
++    lua_pushboolean(L, loaded);
++    lua_pushboolean(L, doc->text_view && doc->text_view->hasMoreEpubFragments());
++    return 2;
++}
++
++static int loadAllEpubFragments(lua_State *L) {
++    CreDocument *doc = (CreDocument*) luaL_checkudata(L, 1, "credocument");
++    bool loaded = doc->text_view && doc->text_view->loadAllEpubFragments();
++    lua_pushboolean(L, loaded);
++    return 1;
++}
++
++static int loadEpubFragmentsForXPointer(lua_State *L) {
++    CreDocument *doc = (CreDocument*) luaL_checkudata(L, 1, "credocument");
++    const char *xpointer_str = luaL_checkstring(L, 2);
++    bool loaded = doc->text_view && doc->text_view->loadEpubFragmentsForXPointer(lString32(xpointer_str));
++    lua_pushboolean(L, loaded);
++    return 1;
++}
++
++static int loadPreviousEpubFragmentForXPointer(lua_State *L) {
++    CreDocument *doc = (CreDocument*) luaL_checkudata(L, 1, "credocument");
++    const char *xpointer_str = luaL_checkstring(L, 2);
++    bool loaded = doc->text_view && doc->text_view->loadPreviousEpubFragmentForXPointer(lString32(xpointer_str));
++    lua_pushboolean(L, loaded);
++    return 1;
++}
++
+ static int getImageDataFromPosition(lua_State *L) {
+     CreDocument *doc = (CreDocument*) luaL_checkudata(L, 1, "credocument");
+     int x = luaL_checkint(L, 2);
+@@ -4449,6 +4519,12 @@ static const struct luaL_Reg credocument_meth[] = {
+     {"findAllText", findAllText},
+     {"isXPointerInCurrentPage", isXPointerInCurrentPage},
+     {"isXPointerInDocument", isXPointerInDocument},
++    {"hasMoreEpubFragments", hasMoreEpubFragments},
++    {"hasUnloadedEpubFragments", hasUnloadedEpubFragments},
++    {"loadNextEpubFragment", loadNextEpubFragment},
++    {"loadAllEpubFragments", loadAllEpubFragments},
++    {"loadEpubFragmentsForXPointer", loadEpubFragmentsForXPointer},
++    {"loadPreviousEpubFragmentForXPointer", loadPreviousEpubFragmentForXPointer},
+     {"getLinkFromPosition", getLinkFromPosition},
+     {"getWordFromPosition", getWordFromPosition},
+     {"getTextFromPositions", getTextFromPositions},

@@ -1,0 +1,800 @@
+diff --git a/frontend/apps/reader/modules/readerrolling.lua b/frontend/apps/reader/modules/readerrolling.lua
+index 0fb68ff66..36bd2c4ca 100644
+--- a/frontend/apps/reader/modules/readerrolling.lua
++++ b/frontend/apps/reader/modules/readerrolling.lua
+@@ -274,6 +274,20 @@ function ReaderRolling:onReadSettings(config)
+ end
+ 
+ function ReaderRolling:onCloseDocument()
++    -- A huge cache is slower to open than the progressive (fast) opening, so do not
++    -- reuse it: mark it invalid and the next opening will be progressive again.
++    local HEAVY_CACHE_MB = 24
++    local doc = self.ui.document
++    if doc and doc:hasCacheFile() then
++        local lfs = require("libs/libkoreader-lfs")
++        local path = doc:getCacheFilePath()
++        local size = path and lfs.attributes(path, "size") or 0
++        if size > HEAVY_CACHE_MB * 1024 * 1024 then
++            doc:invalidateCacheFile()
++        end
++    end
++
++    if self._idle_load_task then UIManager:unschedule(self._idle_load_task) end
+     self:tearDownRerenderingAutomation()
+     -- Unschedule anything that might still somehow be...
+     if self.mark_func then
+@@ -342,6 +356,51 @@ function ReaderRolling:onSaveSettings()
+     self.ui.doc_settings:saveSetting("partial_rerendering", self.partial_rerendering)
+ end
+ 
++-- Progressive loading: keep a few screens of text loaded ahead of the reader.
++-- Import only when the reader approaches the loaded boundary; never complete
++-- the remaining book automatically.
++local PREFETCH_SCREENS = 10 -- screens of text to keep loaded ahead of the reader
++local PREFETCH_DELAY = 0.4 -- seconds after a page turn, so the turn is drawn first
++local IDLE_LOAD_FIRST_DELAY = 2 -- kept only because onReaderReady passes it
++
++function ReaderRolling:_queueIdleLoad(delay)
++    if not self._idle_load_task then
++        self._idle_load_task = function() self:_idleLoadStep() end
++    end
++    UIManager:unschedule(self._idle_load_task)
++    UIManager:scheduleIn(delay, self._idle_load_task)
++end
++
++-- Called on reader activity (page turns, position updates, document ready).
++function ReaderRolling:_scheduleIdleLoad()
++    local document = self.ui.document
++    if not document or not document._fast_open_partial then return end
++    self._idle_last_activity = os.time()
++    self:_queueIdleLoad(PREFETCH_DELAY)
++end
++
++function ReaderRolling:_idleLoadStep()
++    local doc = self.ui.document
++    if not doc or not doc._fast_open_partial or not doc:hasMoreEpubFragments() then
++        return
++    end
++    -- Do nothing while a menu or dialog is on top of the reader. The next
++    -- page/position update will schedule prefetch again when the reader is visible.
++    local top = UIManager:getTopmostVisibleWidget() or {}
++    if top.name ~= "ReaderUI" then
++        return
++    end
++    local ahead = (doc.info.doc_height or 0) - (doc:getCurrentPos() or 0)
++    local need_prefetch = ahead < self.ui.dimen.h * PREFETCH_SCREENS
++    -- Never fill in the whole book: it bounds RAM, CPU and cache writes.
++    if not need_prefetch then return end
++    -- One chapter per step, so input can be handled in between.
++    -- Stop on failure so the same chapter is never retried in a loop.
++    if doc:loadNextEpubFragment() then
++        self:_queueIdleLoad(0.2)
++    end
++end
++
+ function ReaderRolling:onReaderReady()
+     self:setupTouchZones()
+     if self.hide_nonlinear_flows then
+@@ -355,6 +414,12 @@ function ReaderRolling:onReaderReady()
+             end
+         end)
+     end
++
++    local cpath = self.ui.document._document:getCacheFilePath()
++    if cpath and cpath:sub(-5) == ".keep" then
++        require("libs/libkoreader-lfs").touch(cpath)
++    end
++    self:_scheduleIdleLoad(IDLE_LOAD_FIRST_DELAY)
+ end
+ 
+ function ReaderRolling:setupTouchZones()
+@@ -442,6 +507,54 @@ function ReaderRolling:addToMainMenu(menu_items)
+             help_text = hide_nonlinear_text,
+         }
+     end
++    menu_items.fast_book_opening = {
++        text = _("Fast EPUB opening"),
++        checked_func = function()
++            return G_reader_settings:nilOrTrue("cre_fast_open")
++        end,
++        callback = function()
++            if G_reader_settings:nilOrTrue("cre_fast_open") then
++                G_reader_settings:makeFalse("cre_fast_open")
++            else
++                G_reader_settings:makeTrue("cre_fast_open")
++            end
++        end,
++        hold_callback = function()
++            UIManager:show(ConfirmBox:new{
++                text = _([[When enabled, KOReader opens the first few chapters of a large EPUB first, then imports later chapters into the same document as you approach them or follow a link.
++
++The page count and progress are provisional until more chapters are loaded. Links and TOC entries to unloaded chapters remain available. This affects EPUB files with multiple spine chapters; a single very large XHTML chapter still has to be parsed as one unit.]]),
++            })
++        end,
++    }
++    menu_items.fast_book_open_initial_fragments = {
++        text_func = function()
++            local value = tonumber(G_reader_settings:readSetting("cre_fast_open_initial_fragments")) or 2
++            return T(_("Initial EPUB chapters: %1"), value)
++        end,
++        enabled_func = function()
++            return G_reader_settings:nilOrTrue("cre_fast_open")
++        end,
++        keep_menu_open = true,
++        callback = function(touchmenu_instance)
++            local SpinWidget = require("ui/widget/spinwidget")
++            UIManager:show(SpinWidget:new{
++                title_text = _("Initial EPUB chapters"),
++                info_text = _([[Choose how many linear EPUB chapters are parsed before the reader opens. Fewer chapters usually mean a faster first display, but more chapter transitions may need loading later. This setting can be changed without rebuilding KOReader.]]),
++                value = tonumber(G_reader_settings:readSetting("cre_fast_open_initial_fragments")) or 2,
++                value_min = 1,
++                value_max = 12,
++                value_step = 1,
++                value_hold_step = 1,
++                default_value = 2,
++                precision = "%d",
++                callback = function(spin)
++                    G_reader_settings:saveSetting("cre_fast_open_initial_fragments", spin.value)
++                    touchmenu_instance:updateItems()
++                end,
++            })
++        end,
++    }
+     menu_items.partial_rerendering = {
+         text = _("Enable partial renderings"),
+         enabled_func = function()
+@@ -688,11 +801,13 @@ function ReaderRolling:onHandledAsSwipe()
+ end
+ 
+ function ReaderRolling:onPosUpdate(new_pos)
++    self:_scheduleIdleLoad()
+     self.current_pos = new_pos
+     self:updateBatteryState()
+ end
+ 
+ function ReaderRolling:onPageUpdate(new_page)
++    self:_scheduleIdleLoad()
+     self.current_page = new_page
+     self:updateBatteryState()
+ end
+@@ -907,15 +1022,44 @@ function ReaderRolling:onGotoViewRel(diff)
+             end
+         end
+         local old_pos = self.current_pos
++        if diff < 0 and old_pos <= 0 then
++            -- At the top of a resumed chapter the DOM may still begin at y=0
++            -- because earlier chapters are empty placeholders. Populate one
++            -- previous chapter before clamping this backward gesture to zero.
++            local current_xpointer = self.ui.document:getXPointer()
++            if self.ui.document:loadPreviousEpubFragmentForXPointer(current_xpointer) then
++                self.ui.document:gotoXPointer(current_xpointer)
++                self.current_pos = self.ui.document:getCurrentPos()
++            end
++        end
+         -- Only draw dim area when we moved a whole page (not when smaller scroll with Pan)
+         local do_dim_area = math.abs(diff) == 1
+         self:_gotoPos(self.current_pos + pan_diff, do_dim_area)
+-        if diff > 0 and old_pos == self.current_pos then
++        if diff > 0 and old_pos == self.current_pos
++                and not self.ui.document:hasMoreEpubFragments() then
+             self.ui:handleEvent(Event:new("EndOfBook"))
+         end
+     elseif self.view.view_mode == "page" then
+         local page_count = self.ui.document:getVisiblePageNumberCount()
+         local old_page = self.current_page
++        if diff > 0 and old_page then
++            -- A page turn at the current end can have no next page yet because
++            -- the following chapter is still an empty placeholder. Materialize
++            -- it before asking crengine for the next page, so one swipe advances
++            -- into the chapter instead of being consumed only by loading it.
++            self:_loadMoreEpubContent(old_page)
++        elseif diff < 0 and old_page and self.ui.document:getPrevPage(old_page) <= 0 then
++            -- Likewise, when the current chapter is the first populated one,
++            -- getPrevPage() cannot return the earlier placeholder yet. Load one
++            -- earlier linear chapter, preserve the current anchor, then resolve
++            -- the previous page against the expanded page list.
++            local current_xpointer = self.ui.document:getXPointer()
++            if self.ui.document:loadPreviousEpubFragmentForXPointer(current_xpointer) then
++                self.ui.document:gotoXPointer(current_xpointer)
++                self.current_page = self.ui.document:getCurrentPage()
++                old_page = self.current_page
++            end
++        end
+         -- we're in paged mode, so round up
+         if diff > 0 then
+             diff = math.ceil(diff)
+@@ -938,8 +1082,11 @@ function ReaderRolling:onGotoViewRel(diff)
+         else
+             new_page = new_page + diff*page_count
+         end
+-        self:_gotoPage(new_page)
+-        if diff > 0 and old_page == self.current_page then
++        -- Progressive loading was handled above, before resolving getNextPage()
++        -- or getPrevPage(), so avoid a second import in _gotoPage().
++        self:_gotoPage(new_page, nil, nil, true)
++        if diff > 0 and old_page == self.current_page
++                and not self.ui.document:hasMoreEpubFragments() then
+             self.ui:handleEvent(Event:new("EndOfBook"))
+         end
+     end
+@@ -1125,9 +1272,81 @@ end
+ --[[
+     PosUpdate event is used to signal other widgets that pos has been changed.
+ --]]
+-function ReaderRolling:_gotoPos(new_pos, do_dim_area)
++function ReaderRolling:_loadMoreEpubContent(target_position)
++    local document = self.ui.document
++    if not document or not document.hasMoreEpubFragments
++            or not document:hasMoreEpubFragments() or target_position == nil then
++        return false
++    end
++
++    local loaded_any = false
++    -- Load one content-bearing chapter per input event. Empty or unsupported
++    -- spine entries may be skipped (up to a small bound), but stop as soon as
++    -- the page list or document height grows so page turns never trigger a
++    -- burst of several large chapter parses.
++    for _ = 1, 4 do
++        local page_count_before = document:getPageCount()
++        local height_before = document.info.doc_height or 0
++        local near_end
++        if self.view.view_mode == "page" then
++            local visible_count = document:getVisiblePageCount()
++            near_end = (document:getCurrentPos() or 0) > height_before - self.ui.dimen.h * 3
++        else
++            local visible_height = self.ui.dimen.h - ((self.view.footer_visible and not self.view.footer.settings.reclaim_height) and self.view.footer:getHeight() or 0)
++            near_end = target_position > height_before - visible_height * 2
++        end
++        if not near_end or not document:hasMoreEpubFragments() then break end
++        local ok = document:loadNextEpubFragment()
++        if not ok then break end
++        loaded_any = true
++        local page_count_after = document:getPageCount()
++        local height_after = document.info.doc_height or 0
++        if page_count_after > page_count_before or height_after > height_before then
++            break
++        end
++    end
++    return loaded_any
++end
++
++function ReaderRolling:_gotoPos(new_pos, do_dim_area, skip_progressive_preload)
+     if new_pos == self.current_pos then return end
+     if new_pos < 0 then new_pos = 0 end
++    if not skip_progressive_preload and self.current_pos
++            and self.ui.document.hasUnloadedEpubFragments
++            and self.ui.document:hasUnloadedEpubFragments() then
++        local visible_height = self.ui.dimen.h
++            - ((self.view.footer_visible and not self.view.footer.settings.reclaim_height)
++                and self.view.footer:getHeight() or 0)
++        -- Large absolute jumps (for example, dragging the scroll bar) need a
++        -- complete height map. Incremental chapter insertion would otherwise
++        -- change the coordinate system underneath the requested destination.
++        if math.abs(new_pos - self.current_pos) > math.max(visible_height * 3, self.ui.dimen.h * 2) then
++            -- In scroll mode, large jumps are generally expressed as a
++            -- position in the current document-height range (e.g. scrollbar
++            -- dragging). Preserve that fraction when the full height becomes
++            -- known, rather than reusing an obsolete partial-document Y value.
++            local old_height = math.max(1, self.ui.document.info.doc_height or 1)
++            local target_fraction = math.max(0, math.min(1, new_pos / old_height))
++            if self.ui.document:loadAllEpubFragments() then
++                self.current_pos = self.ui.document:getCurrentPos()
++                self.current_page = self.ui.document:getCurrentPage()
++                new_pos = target_fraction * (self.ui.document.info.doc_height or old_height)
++            end
++        end
++    end
++    if not skip_progressive_preload and self.current_pos and new_pos < self.current_pos then
++        -- Loading a chapter before the current one changes absolute Y offsets.
++        -- Keep the current text anchor, then reapply the user's relative scroll.
++        local relative_delta = new_pos - self.current_pos
++        local current_xpointer = self.ui.document:getXPointer()
++        if self.ui.document:loadPreviousEpubFragmentForXPointer(current_xpointer) then
++            self.ui.document:gotoXPointer(current_xpointer, true)
++            self.current_pos = self.ui.document:getCurrentPos()
++            new_pos = self.current_pos + relative_delta
++        end
++    elseif not skip_progressive_preload and new_pos >= (self.current_pos or 0) then
++        self:_loadMoreEpubContent(new_pos)
++    end
+     -- Don't go past end of document, and ensure last line of the document
+     -- is shown just above the footer, whether footer is visible or not
+     local max_pos = self.ui.document.info.doc_height - self.ui.dimen.h + self.view.footer:getHeight()
+@@ -1165,6 +1384,10 @@ function ReaderRolling:_gotoPos(new_pos, do_dim_area)
+ end
+ 
+ function ReaderRolling:_gotoPercent(new_percent)
++    if self.ui.document.hasUnloadedEpubFragments
++            and self.ui.document:hasUnloadedEpubFragments() then
++        self.ui.document:loadAllEpubFragments()
++    end
+     if self.view.view_mode == "page" then
+         self:_gotoPage(new_percent * self.ui.document:getPageCount() * (1/100))
+     else
+@@ -1172,7 +1395,7 @@ function ReaderRolling:_gotoPercent(new_percent)
+     end
+ end
+ 
+-function ReaderRolling:_gotoPage(new_page, free_first_page, internal)
++function ReaderRolling:_gotoPage(new_page, free_first_page, internal, skip_progressive_preload)
+     if self.ui.document:getVisiblePageCount() > 1 and not free_first_page
+             and (internal or self.ui.document:getVisiblePageNumberCount() == 2) then
+         -- Ensure we always have the first of the two pages odd
+@@ -1188,6 +1411,35 @@ function ReaderRolling:_gotoPage(new_page, free_first_page, internal)
+             end
+         end
+     end
++    if not skip_progressive_preload and self.current_page
++            and self.ui.document.hasUnloadedEpubFragments
++            and self.ui.document:hasUnloadedEpubFragments() then
++        local visible_pages = math.max(1, self.ui.document:getVisiblePageCount())
++        -- Numeric jumps are absolute page coordinates. They cannot be adjusted
++        -- reliably while earlier/later chapters are still placeholders, so
++        -- materialize once before honoring a large jump. Normal page turns
++        -- continue loading one chapter at a time near the current boundary.
++        if math.abs(new_page - self.current_page) > math.max(6, visible_pages * 3) then
++            if self.ui.document:loadAllEpubFragments() then
++                self.current_page = self.ui.document:getCurrentPage()
++                self.current_pos = self.ui.document:getCurrentPos()
++            end
++        end
++    end
++    if not skip_progressive_preload and self.current_page and new_page < self.current_page then
++        -- Earlier chapters are placeholders until we approach them from the
++        -- current location. Loading one shifts absolute page numbers; preserve
++        -- the current XPointer and apply the same relative page movement.
++        local relative_page_delta = new_page - self.current_page
++        local current_xpointer = self.ui.document:getXPointer()
++        if self.ui.document:loadPreviousEpubFragmentForXPointer(current_xpointer) then
++            self.ui.document:gotoXPointer(current_xpointer, true)
++            self.current_page = self.ui.document:getCurrentPage()
++            new_page = self.current_page + relative_page_delta
++        end
++    elseif not skip_progressive_preload and (not self.current_page or new_page >= self.current_page) then
++        self:_loadMoreEpubContent(new_page)
++    end
+     if self.current_page then
+         self.ui:handleEvent(Event:new("PageChangeAnimation", new_page > self.current_page))
+     end
+@@ -1201,10 +1453,13 @@ function ReaderRolling:_gotoPage(new_page, free_first_page, internal)
+ end
+ 
+ function ReaderRolling:_gotoXPointer(xpointer)
++    -- The XPointer lookup has already materialized the destination chapter.
++    -- Do not also preload a chapter relative to the old page/position: doing so
++    -- would shift the target after a TOC, bookmark or hyperlink jump.
+     if self.view.view_mode == "page" then
+-        self:_gotoPage(self.ui.document:getPageFromXPointer(xpointer))
++        self:_gotoPage(self.ui.document:getPageFromXPointer(xpointer), nil, nil, true)
+     else
+-        self:_gotoPos(self.ui.document:getPosFromXPointer(xpointer))
++        self:_gotoPos(self.ui.document:getPosFromXPointer(xpointer), nil, true)
+     end
+ end
+ 
+@@ -1630,6 +1885,14 @@ end
+ -- sane by restarting with fresh Reader and crengine instances.
+ 
+ function ReaderRolling:handleRenderingDelayed()
++    -- KOReader's background rerender subprocess works on the current DOM.
++    -- It must never render or cache the still-empty progressive placeholders.
++    -- Appearance changes already require a full layout pass, so finish the EPUB
++    -- import first; the existing rerender/reload workflow can then proceed.
++    if self.ui.document.hasUnloadedEpubFragments
++            and self.ui.document:hasUnloadedEpubFragments() then
++        self.ui.document:loadAllEpubFragments()
++    end
+     -- Partial rendering will happen on next drawing: let it be known.
+     -- Pages and ToC will be invalid, some modules may want to disable
+     -- some features (ie. reading statistics should stop accounting
+@@ -1859,12 +2122,23 @@ function ReaderRolling:setupRerenderingAutomation()
+                             -- is sane to reload from.
+                             -- Let subprocess know it can save cache
+                             shared_state[2] = 1
++                            if self.fast_open_background then
++                                -- Writing a huge cache can take a long time on slow flash storage:
++                                -- keep the UI alive and poll instead of blocking until the subprocess ends.
++                                UIManager:scheduleIn(1, self._stepRerenderingAutomation)
++                                return
++                            end
+                             -- And wait for it to end (successfully or not)
+                             self:_waitOrKillCurrentRerenderingSubprocess(true)
+                         end
+                         -- Otherwise, no background rerendering needed, or the subprocess died: go on with the reload.
+                         -- We're done with background stuff and icon animations: reallow standby
+                         self.rendering_state = self.RENDERING_STATE.DO_RELOAD_DOCUMENT
++                        if self.fast_open_background then
++                            -- The cache file was created by the subprocess, so this process does not
++                            -- know it yet: rebuild crengine's in-memory cache index before reloading.
++                            require("document/credocument").cacheInit()
++                        end
+                         self.ui:reloadDocument(nil, true) -- seamless reload (no infomsg, no flash)
+                     end
+                     return
+@@ -1882,6 +2156,61 @@ function ReaderRolling:setupRerenderingAutomation()
+     end
+ end
+ 
++-- Caches of books that were expensive to build are renamed to "*.cr3.keep".
++-- crengine ignores such files in its 64 MB LRU, so they are never evicted.
++-- We enforce our own cap on the kept files instead.
++local FAST_OPEN_KEEP_MIN_SECONDS = 10 -- only keep caches that took this long to build
++local FAST_OPEN_KEEP_MAX_MB = 256 -- total size of all kept caches
++
++function ReaderRolling:_pinFastOpenCache(cache_path, build_seconds)
++    if not cache_path or build_seconds < FAST_OPEN_KEEP_MIN_SECONDS then return end
++    local lfs = require("libs/libkoreader-lfs")
++    if lfs.attributes(cache_path, "mode") ~= "file" then return end
++    local keep_path = cache_path .. ".keep"
++    os.remove(keep_path)
++    if not os.rename(cache_path, keep_path) then return end
++    -- Enforce our own cap, evicting the oldest kept caches first.
++    local dir = cache_path:match("^(.*)/[^/]+$")
++    if not dir then return end
++    local files, total = {}, 0
++    for name in lfs.dir(dir) do
++        if name:sub(-9) == ".cr3.keep" then
++            local path = dir .. "/" .. name
++            local attr = lfs.attributes(path)
++            if attr and attr.mode == "file" then
++                table.insert(files, { path = path, size = attr.size, mtime = attr.modification })
++                total = total + attr.size
++            end
++        end
++    end
++    table.sort(files, function(a, b) return a.mtime < b.mtime end)
++    local max_bytes = (G_reader_settings:readSetting("cre_fast_open_keep_max_mb")
++        or FAST_OPEN_KEEP_MAX_MB) * 1024 * 1024
++    for _, f in ipairs(files) do
++        if total <= max_bytes then break end
++        if f.path ~= keep_path then
++            os.remove(f.path)
++            total = total - f.size
++        end
++    end
++end
++
++function ReaderRolling:startFastOpenBackground()
++    do return end -- disabled: the idle/prefetch loader replaces the background process
++    if not self.ui.document or not self.ui.document._fast_open_partial
++            or self.fast_open_background then
++        return
++    end
++    -- Safety net: if the cache never gets reused, do not loop reload after reload.
++    local last_try = self.ui.doc_settings:readSetting("fast_open_bg_try_time") or 0
++    if os.time() - last_try < 120 then return end
++    self.ui.doc_settings:saveSetting("fast_open_bg_try_time", os.time())
++    logger.info("Fast Book Opening: starting full EPUB load/render in background")
++    self.fast_open_background = true
++    self:setupRerenderingAutomation()
++    self._stepRerenderingAutomation(self.RENDERING_STATE.FULL_RENDERING_IN_BACKGROUND)
++end
++
+ function ReaderRolling:tearDownRerenderingAutomation()
+     if self._stepRerenderingAutomation then
+         UIManager:unschedule(self._stepRerenderingAutomation)
+@@ -1916,7 +2245,16 @@ function ReaderRolling:_rerenderInBackground()
+         self.ui.document:enablePartialRerendering(false) -- we want a full render
+ 
+         -- Rerender: this will take some time
++        if self.fast_open_background then
++            self._fobg_t0 = os.time()
++            local doc = self.ui.document
++            local loaded = doc._document:loadDocument(doc.file, false, 0, true)
++            if not loaded then os.exit(1) end
++        end
+         self.ui.document._document:renderDocument()
++        if self.fast_open_background then
++            self._fobg_cache_path = self.ui.document._document:getCacheFilePath()
++        end
+ 
+         -- We could check if we would get "Styles have changed...fully reloading the document may be needed"
+         -- (which happens when CSS properties "display:" and "white-space:" have changed for some nodes, which
+@@ -1971,6 +2309,9 @@ function ReaderRolling:_rerenderInBackground()
+         end
+         logger.dbg("rerendering subprocess: going on saving cache")
+         self.ui.document._document:close() -- should save the cache and clean things properly
++        if self.fast_open_background then
++            self:_pinFastOpenCache(self._fobg_cache_path, os.time() - (self._fobg_t0 or os.time()))
++        end
+         -- ffiutil.sleep(1)
+         logger.dbg("rerendering subprocess done")
+     end)
+diff --git a/frontend/apps/reader/readerui.lua b/frontend/apps/reader/readerui.lua
+index 5c0c15551..fe6059ba4 100644
+--- a/frontend/apps/reader/readerui.lua
++++ b/frontend/apps/reader/readerui.lua
+@@ -330,7 +330,14 @@ function ReaderUI:init()
+         -- make sure we render document first before calling any callback
+         self:registerPostInitCallback(function()
+             local start_time = time.now()
+-            if not self.document:loadDocument() then
++            -- Fast opening can also resume a saved XPointer: the engine imports
++            -- through that chapter initially, then continues progressively.
++            -- A legacy percent-only position cannot identify a target chapter.
++            local last_xpointer = self.doc_settings:readSetting("last_xpointer")
++            local has_reliable_xpointer = last_xpointer and last_xpointer ~= ""
++            local allow_fast_open = has_reliable_xpointer
++                or not self.doc_settings:has("last_percent")
++            if not self.document:loadDocument(nil, allow_fast_open, last_xpointer) then
+                 self:dealWithLoadDocumentFailure()
+             end
+             logger.dbg(string.format("  loading took %.3f seconds", time.to_s(time.since(start_time))))
+@@ -342,7 +349,6 @@ function ReaderUI:init()
+             start_time = time.now()
+             self.document:render()
+             logger.dbg(string.format("  rendering took %.3f seconds", time.to_s(time.since(start_time))))
+-
+             -- Uncomment to output the built DOM (for debugging)
+             -- logger.dbg(self.document:getHTMLFromXPointer(".0", 0x6830))
+         end)
+diff --git a/frontend/document/credocument.lua b/frontend/document/credocument.lua
+index e55c766af..43b1dc88a 100644
+--- a/frontend/document/credocument.lua
++++ b/frontend/document/credocument.lua
+@@ -25,6 +25,7 @@ local CreDocument = Document:extend{
+ 
+     _document = false,
+     _loaded = false,
++    _fast_open_partial = false,
+     _view_mode = nil,
+     _smooth_scaling = false,
+     _nightmode_images = true,
+@@ -155,6 +156,7 @@ function CreDocument:init()
+ 
+     self.flows = {}
+     self.page_in_flow = {}
++    self.last_linear_page = nil
+ 
+     -- June 2018: epub.css has been cleaned to be more conforming to HTML specs
+     -- and to not include class name based styles (with conditional compatibility
+@@ -295,12 +297,62 @@ function CreDocument:setupDefaultView()
+     end
+ end
+ 
+-function CreDocument:loadDocument(full_document)
++function CreDocument:loadDocument(full_document, allow_fast_open, required_xpointer)
+     if not self._loaded then
+         local only_metadata = full_document == false
+-        logger.dbg("CreDocument: loading document...")
+-        if self._document:loadDocument(self.file, only_metadata) then
++        local initial_spine_items = 0
++        self._fast_open_partial = false
++        local lower_file = self.file and self.file:lower() or ""
++        local is_epub_file = not only_metadata
++            and (lower_file:match("%.epub$") ~= nil or lower_file:match("%.kepub$") ~= nil)
++        local fast_epub_enabled = is_epub_file
++            and G_reader_settings:nilOrTrue("cre_fast_open")
++        -- The central-directory cache fingerprint is an EPUB optimization in
++        -- both progressive and normal mode. Keep it independent of the toggle
++        -- so disabling progressive loading can still reuse its completed cache.
++        local use_fast_epub_cache_key = is_epub_file
++        if fast_epub_enabled and allow_fast_open then
++            initial_spine_items = tonumber(G_reader_settings:readSetting("cre_fast_open_initial_fragments")) or 2
++            initial_spine_items = math.max(1, math.min(initial_spine_items, 12))
++
++            -- When resuming a previously opened book, import through the saved
++            -- chapter in the initial batch. This avoids a sequence of chapter
++            -- loads before restoring the reader position.
++            if required_xpointer and required_xpointer ~= "" then
++                local fragment_index = tonumber(required_xpointer:match("_doc_fragment_(%d+)"))
++                if not fragment_index then
++                    local ordinal = tonumber(required_xpointer:match("DocFragment%[(%d+)%]"))
++                    if ordinal and ordinal > 0 then
++                        fragment_index = ordinal - 1
++                    end
++                end
++                if not fragment_index then
++                    -- Do not risk restoring an opaque legacy XPointer into a
++                    -- partial DOM whose chapter structure is unknown.
++                    initial_spine_items = 0
++                end
++            end
++        end
++        logger.dbg("CreDocument: loading document... initial EPUB fragments:", initial_spine_items)
++        local loaded, was_partial = self._document:loadDocument(
++            self.file, only_metadata, initial_spine_items, use_fast_epub_cache_key)
++        if loaded then
+             self._loaded = true
++            self._fast_open_partial = was_partial == true
++            if self._fast_open_partial then
++                logger.info("Fast Book Opening: progressive EPUB mode enabled")
++                -- Restore the saved location by importing only its chapter,
++                -- rather than parsing every chapter before it.
++                if required_xpointer and required_xpointer ~= ""
++                        and not self._document:loadEpubFragmentsForXPointer(required_xpointer) then
++                    logger.warn("Fast Book Opening: saved XPointer could not be mapped; loading complete EPUB for safe position restore")
++                    if self._document:loadAllEpubFragments() then
++                        self._fast_open_partial = false
++                    else
++                        logger.err("Fast Book Opening: unable to load complete EPUB after saved-position fallback")
++                    end
++                end
++            end
+             logger.dbg("CreDocument: loading done.")
+         else
+             logger.dbg("CreDocument: loading failed.")
+@@ -309,7 +361,74 @@ function CreDocument:loadDocument(full_document)
+     return self._loaded
+ end
+ 
++function CreDocument:hasMoreEpubFragments()
++    return self._document and self._document:hasMoreEpubFragments() or false
++end
++
++function CreDocument:hasUnloadedEpubFragments()
++    return self._document and self._document:hasUnloadedEpubFragments() or false
++end
++
++function CreDocument:updateProgressiveMetrics()
++    if not self._fast_open_partial or not self.been_rendered then return end
++    self.info.doc_height = self._document:getFullHeight()
++    self.info.number_of_pages = self._document:getPages()
++    if self.hide_nonlinear_flows then
++        self:cacheFlows()
++    end
++    self._fast_open_partial = self:hasUnloadedEpubFragments()
++end
++
++function CreDocument:loadNextEpubFragment()
++    if not self._document then return false end
++    local loaded = self._document:loadNextEpubFragment()
++    if loaded then
++        self:updateProgressiveMetrics()
++    end
++    return loaded
++end
++
++function CreDocument:loadAllEpubFragments()
++    if not self._document then return false end
++    -- Adding earlier chapters shifts the absolute Y coordinates of the current
++    -- position. Preserve the current XPointer and restore it after population.
++    local current_xpointer = self.been_rendered and self._document:getXPointer() or nil
++    if not self._document:loadAllEpubFragments() then
++        return false
++    end
++    if self.been_rendered then
++        self:updateProgressiveMetrics()
++        if current_xpointer then
++            self._document:gotoXPointer(current_xpointer)
++        end
++    end
++    return true
++end
++
++function CreDocument:loadEpubFragmentsForXPointer(xpointer)
++    if not self._document or not self._document:loadEpubFragmentsForXPointer(xpointer) then
++        return false
++    end
++    self:updateProgressiveMetrics()
++    return true
++end
++
++function CreDocument:loadPreviousEpubFragmentForXPointer(xpointer)
++    if not self._document or not self._document:loadPreviousEpubFragmentForXPointer(xpointer) then
++        return false
++    end
++    self:updateProgressiveMetrics()
++    return true
++end
++
+ function CreDocument:render()
++    -- The first progressive render must stay small. Any later full render
++    -- (for example after a font, margin, or orientation change) must first
++    -- materialize all chapters, otherwise the new layout would paginate empty
++    -- placeholders and could leave them missing from the subsequent cache.
++    if self.been_rendered and self._fast_open_partial then
++        self:loadAllEpubFragments()
++    end
+     -- load document before rendering
+     self:loadDocument()
+     -- This is now configurable and done by ReaderRolling:
+@@ -876,8 +995,22 @@ function CreDocument:getHeaderHeight()
+     return self._document:getHeaderHeight()
+ end
+ 
+-function CreDocument:gotoXPointer(xpointer)
++function CreDocument:gotoXPointer(xpointer, skip_progressive_load)
+     logger.dbg("CreDocument: goto xpointer", xpointer)
++    -- ReaderRolling uses this flag only to restore the same visible anchor
++    -- after inserting a preceding chapter. That is not a user navigation jump
++    -- and must not reset the progressive forward/backward cursors.
++    if self._fast_open_partial and not skip_progressive_load then
++        if not self:loadEpubFragmentsForXPointer(xpointer) then
++            -- Compatibility fallback for older/opaque bookmark and history
++            -- XPointers. Preserve navigation correctness rather than leaving
++            -- the user at an empty placeholder.
++            logger.warn("Fast Book Opening: XPointer target could not be imported; loading complete EPUB")
++            if self:loadAllEpubFragments() then
++                self._fast_open_partial = false
++            end
++        end
++    end
+     self._document:gotoXPointer(xpointer)
+ end
+ 
+@@ -890,14 +1023,22 @@ function CreDocument:getPageXPointer(page)
+ end
+ 
+ function CreDocument:isXPointerInDocument(xp)
++    -- Pending chapter anchors are valid destinations while their DocFragment
++    -- placeholder exists. They are populated only when the location is used.
+     return self._document:isXPointerInDocument(xp)
+ end
+ 
+ function CreDocument:getPosFromXPointer(xp)
++    if self._fast_open_partial then
++        self:loadEpubFragmentsForXPointer(xp)
++    end
+     return self._document:getPosFromXPointer(xp)
+ end
+ 
+ function CreDocument:getPageFromXPointer(xp)
++    if self._fast_open_partial then
++        self:loadEpubFragmentsForXPointer(xp)
++    end
+     return self._document:getPageFromXPointer(xp)
+ end
+ 
+@@ -1018,17 +1159,24 @@ end
+ 
+ function CreDocument:gotoLink(link)
+     logger.dbg("CreDocument: goto link", link)
++    -- Resolve an internal chapter target before crengine tries to find its id.
++    if self._fast_open_partial and link then
++        self:loadEpubFragmentsForXPointer(link)
++    end
++    self:updateProgressiveMetrics()
+     self._document:gotoLink(link)
+ end
+ 
+ function CreDocument:goBack()
+     logger.dbg("CreDocument: go back")
+     self._document:goBack()
++    self:updateProgressiveMetrics()
+ end
+ 
+ function CreDocument:goForward(link)
+     logger.dbg("CreDocument: go forward")
+     self._document:goForward()
++    self:updateProgressiveMetrics()
+ end
+ 
+ function CreDocument:getCurrentPage(internal)
+@@ -1435,11 +1583,13 @@ function CreDocument:getAndClearRegexSearchError()
+ end
+ 
+ function CreDocument:findText(pattern, origin, direction, case_insensitive, page, regex, max_hits, search_flags)
++    if self._fast_open_partial then self:loadAllEpubFragments() end
+     logger.dbg("CreDocument: find text", pattern, origin, direction == 1, case_insensitive, regex, max_hits, search_flags)
+     return self._document:findText(pattern, origin, direction == 1, case_insensitive, regex, max_hits, search_flags)
+ end
+ 
+ function CreDocument:findAllText(pattern, case_insensitive, nb_context_words, max_hits, regex, search_flags)
++    if self._fast_open_partial then self:loadAllEpubFragments() end
+     logger.dbg("CreDocument: find all text", pattern, case_insensitive, regex, max_hits, true, nb_context_words, search_flags)
+     return self._document:findAllText(pattern, case_insensitive, regex, max_hits, true, nb_context_words, search_flags)
+ end
+@@ -1482,6 +1632,9 @@ function CreDocument:isRerenderingDelayed()
+ end
+ 
+ function CreDocument:isBuiltDomStale()
++    -- The initial style hash was taken while most chapters were empty
++    -- placeholders, so it always differs once chapters are imported.
++    if self._fast_open_partial then return false end
+     return self._document:isBuiltDomStale()
+ end
+ 
+diff --git a/frontend/ui/elements/reader_menu_order.lua b/frontend/ui/elements/reader_menu_order.lua
+index 131c3d709..0838742b8 100644
+--- a/frontend/ui/elements/reader_menu_order.lua
++++ b/frontend/ui/elements/reader_menu_order.lua
+@@ -91,6 +91,8 @@ local order = {
+         "document_end_action",
+         "language_support",
+         "----------------------------",
++        "fast_book_opening",
++        "fast_book_open_initial_fragments",
+         "partial_rerendering",
+     },
+     device = {

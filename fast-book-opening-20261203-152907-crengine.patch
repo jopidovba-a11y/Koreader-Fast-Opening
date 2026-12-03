@@ -1,0 +1,1739 @@
+diff --git a/crengine/include/epubfmt.h b/crengine/include/epubfmt.h
+index 9898bea8..5213bb93 100644
+--- a/crengine/include/epubfmt.h
++++ b/crengine/include/epubfmt.h
+@@ -7,7 +7,8 @@
+ bool DetectEpubFormat( LVStreamRef stream );
+ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * doc, LVDocViewCallback * progressCallback,
+     CacheLoadingCallback * formatCallback, bool metadataOnly = false,
+-    const elem_def_t * node_scheme=NULL, const attr_def_t * attr_scheme=NULL, const ns_def_t * ns_scheme=NULL);
++    const elem_def_t * node_scheme=NULL, const attr_def_t * attr_scheme=NULL, const ns_def_t * ns_scheme=NULL,
++    int initialSpineItems = 0, bool useFastEpubCacheKey = false, bool * wasPartialLoaded = NULL);
+ lString32 EpubGetRootFilePath( LVContainerRef m_arc );
+ LVStreamRef GetEpubCoverpage(LVContainerRef arc);
+ 
+diff --git a/crengine/include/lvdocview.h b/crengine/include/lvdocview.h
+index ee87b0ab..c326f195 100644
+--- a/crengine/include/lvdocview.h
++++ b/crengine/include/lvdocview.h
+@@ -439,6 +439,8 @@ public:
+     void swapToCache();
+     /// save document to cache file, with timeout option
+     ContinuousOperationResult swapToCache(CRTimerUtil & maxTime);
++    /// Start the normal cache pipeline once all progressive EPUB chapters are present.
++    void trySwapCompletedEpubToCache();
+     /// save unsaved data to cache file (if one is created), with timeout option
+     ContinuousOperationResult updateCache(CRTimerUtil & maxTime);
+     /// save unsaved data to cache file (if one is created), w/o timeout
+@@ -950,11 +952,22 @@ public:
+     /// clear view
+     void Clear();
+     /// load document from file
+-    bool LoadDocument( const char * fname, bool metadataOnly = false );
++    bool LoadDocument( const char * fname, bool metadataOnly = false, int initialSpineItems = 0, bool useFastEpubCacheKey = false, bool * wasPartialLoaded = NULL );
+     /// load document from file
+-    bool LoadDocument( const lChar32 * fname, bool metadataOnly = false );
++    bool LoadDocument( const lChar32 * fname, bool metadataOnly = false, int initialSpineItems = 0, bool useFastEpubCacheKey = false, bool * wasPartialLoaded = NULL );
+     /// load document from stream
+-    bool LoadDocument( LVStreamRef stream, bool metadataOnly = false );
++    bool LoadDocument( LVStreamRef stream, bool metadataOnly = false, int initialSpineItems = 0, bool useFastEpubCacheKey = false, bool * wasPartialLoaded = NULL );
++
++    /// Progressive EPUB fragment access. These methods serialize DOM/page-list
++    /// changes with the normal LVDocView mutex and start cache writing only after
++    /// the DOM is complete.
++    bool hasMoreEpubFragments();
++    bool hasUnloadedEpubFragments();
++    bool isEpubProgressiveXPointer(const lString32 &xpointer);
++    bool loadNextEpubFragment();
++    bool loadAllEpubFragments();
++    bool loadEpubFragmentsForXPointer(const lString32 &xpointer);
++    bool loadPreviousEpubFragmentForXPointer(const lString32 &xpointer);
+ 
+     /// save last file position
+     void savePosition();
+diff --git a/crengine/include/lvpagesplitter.h b/crengine/include/lvpagesplitter.h
+index 310079e0..8d9fcf6e 100644
+--- a/crengine/include/lvpagesplitter.h
++++ b/crengine/include/lvpagesplitter.h
+@@ -537,6 +537,8 @@ public:
+     bool wantsLines() { return gather_lines; }
+ 
+     void newFlow( bool nonlinear );
++    /// Continue flow numbering when rendering a chapter into an existing page list.
++    void setMaxFlow(int flow) { if (flow > max_flow) max_flow = flow; }
+ 
+     /// Get the number of links in the current line links list, or
+     // in link_ids when !gather_lines
+diff --git a/crengine/include/lvstream.h b/crengine/include/lvstream.h
+index 7de8c82e..68872363 100644
+--- a/crengine/include/lvstream.h
++++ b/crengine/include/lvstream.h
+@@ -519,6 +519,10 @@ public:
+     virtual const lChar32 * GetName() const = 0;
+     virtual lUInt32         GetFlags() const = 0;
+     virtual bool            IsContainer() const = 0;
++    // Archive formats may expose a per-entry CRC without decoding its payload.
++    // Keep availability separate from the value: zero is a valid CRC32.
++    virtual lUInt32         GetCRC() const { return 0; }
++    virtual bool            HasCRC() const { return false; }
+     LVContainerItemInfo() {}
+     virtual ~LVContainerItemInfo() {}
+ };
+@@ -546,6 +550,7 @@ protected:
+     lString32    m_name;
+     lUInt32      m_flags;
+     lUInt32      m_crc;
++    bool         m_has_crc;
+     bool         m_is_container;
+     lvpos_t      m_srcpos;
+     lvsize_t     m_srcsize;
+@@ -555,7 +560,8 @@ public:
+     virtual const lChar32 * GetName() const { return m_name.empty()?NULL:m_name.c_str(); }
+     virtual lUInt32         GetFlags() const { return m_flags; }
+     virtual bool            IsContainer() const { return m_is_container; }
+-    lUInt32 GetCRC() const { return m_crc; }
++    virtual lUInt32 GetCRC() const { return m_crc; }
++    virtual bool HasCRC() const { return m_has_crc; }
+     lvpos_t GetSrcPos() const { return m_srcpos; }
+     lvsize_t GetSrcSize() const { return m_srcsize; }
+     lUInt32 GetSrcFlags() const { return m_srcflags; }
+@@ -569,15 +575,16 @@ public:
+     {
+         m_name = name;
+     }
+-    void SetItemInfo( lString32 fname, lvsize_t size, lUInt32 flags, lUInt32 crc = 0, bool isContainer = false )
++    void SetItemInfo( lString32 fname, lvsize_t size, lUInt32 flags, lUInt32 crc = 0, bool isContainer = false, bool hasCRC = false )
+     {
+         m_name = fname;
+         m_size = size;
+         m_flags = flags;
+         m_crc = crc;
++        m_has_crc = hasCRC;
+         m_is_container = isContainer;
+     }
+-    LVCommonContainerItemInfo() : m_size(0), m_flags(0), m_crc(0), m_is_container(false),
++    LVCommonContainerItemInfo() : m_size(0), m_flags(0), m_crc(0), m_has_crc(false), m_is_container(false),
+         m_srcpos(0), m_srcsize(0), m_srcflags(0)
+     {
+     }
+diff --git a/crengine/include/lvtinydom.h b/crengine/include/lvtinydom.h
+index b1c7044c..2d7811a5 100644
+--- a/crengine/include/lvtinydom.h
++++ b/crengine/include/lvtinydom.h
+@@ -550,6 +550,9 @@ protected:
+     CacheFile * _cacheFile;
+     bool _cacheFileStale;
+     bool _cacheFileLeaveAsDirty;
++    // Fast-open documents are temporary partial DOMs and must never be persisted
++    // as if they were complete EPUB documents.
++    bool _cacheWritingDisabled;
+     bool _mapped;
+     bool _maperror;
+     int  _mapSavingStage;
+@@ -771,6 +774,8 @@ public:
+ 
+     /// if a cache file is in use
+     bool hasCacheFile() { return _cacheFile != NULL; }
++    /// prevent this temporary document from creating a persistent cache file
++    void setCacheWritingDisabled(bool disabled) { _cacheWritingDisabled = disabled; }
+     /// set cache file as dirty, so it's not re-used on next load
+     void invalidateCacheFile() { _cacheFileLeaveAsDirty = true; }
+     /// get cache file full path
+@@ -2695,6 +2700,10 @@ private:
+ 
+     LVContainerRef _container;
+ 
++    // Owned opaque state used by the EPUB importer for on-demand spine loading.
++    void * _epubProgressiveState;
++    void (*_epubProgressiveStateDeleter)(void *);
++
+     LVHashTable<lUInt32, ListNumberingPropsRef> lists;
+ 
+     LVEmbeddedFontList _fontList;
+@@ -2798,6 +2807,22 @@ public:
+     LVContainerRef getContainer() { return _container; }
+     void setContainer( LVContainerRef cont ) { _container = cont; }
+ 
++    void setEpubProgressiveState(void * state, void (*deleter)(void *)) {
++        if (_epubProgressiveState && _epubProgressiveStateDeleter)
++            _epubProgressiveStateDeleter(_epubProgressiveState);
++        _epubProgressiveState = state;
++        _epubProgressiveStateDeleter = deleter;
++    }
++    void * getEpubProgressiveState() const { return _epubProgressiveState; }
++    bool hasMoreEpubFragments() const;
++    bool hasUnloadedEpubFragments() const;
++    bool isEpubProgressiveXPointer(const lString32 & xpointer) const;
++    bool loadEpubFragment(int index);
++    bool loadNextEpubFragment();
++    bool loadAllEpubFragments();
++    bool loadEpubFragmentsForXPointer(const lString32 & xpointer);
++    bool loadPreviousEpubFragmentForXPointer(const lString32 & xpointer);
++
+ #if BUILD_LITE!=1
+     void clearRendBlockCache() { _renderedBlockCache.clear(); }
+ #endif
+@@ -2969,6 +2994,7 @@ class ldomElementWriter
+     //lxmlElementWriter * pop( lUInt16 id );
+ 
+     ldomElementWriter(ldomDocument * document, lUInt16 nsid, lUInt16 id, ldomElementWriter * parent, bool insert_before_last_child=false);
++    ldomElementWriter(ldomDocument * document, ldomNode * existingElement, ldomElementWriter * parent);
+     ~ldomElementWriter();
+ 
+     friend class ldomDocumentWriter;
+@@ -2998,6 +3024,9 @@ protected:
+     bool _errFlag;
+     bool _headerOnly;
+     bool _popStyleOnFinish;
++    bool _incremental;
++    ldomNode * _existingRoot;
++    ldomNode * _nextExistingNode;
+     lUInt16 _stopTagId;
+     //============================
+     lUInt32 _flags;
+@@ -3044,6 +3073,8 @@ public:
+     /// set document property
+     virtual void OnDocProperty(const char * name, lString8 value) { _document->getProps()->setString(name, value); }
+ 
++    /// Open an already existing node instead of appending a duplicate element.
++    ldomNode * OnTagOpenExistingNode(ldomNode * node);
+     /// returns current element node id
+     virtual lUInt16 getCurrentNodeId() { return _currNode ? _currNode->_element->getNodeId() : 0; }
+     /// returns if currently inside <svg>
+@@ -3051,6 +3082,8 @@ public:
+ 
+     /// constructor
+     ldomDocumentWriter(ldomDocument * document, bool headerOnly=false );
++    /// constructor for appending content into an existing node without resetting the document render state
++    ldomDocumentWriter(ldomDocument * document, ldomNode * existingRoot, bool incremental);
+     /// destructor
+     virtual ~ldomDocumentWriter();
+ };
+@@ -3127,6 +3160,7 @@ private:
+ 
+     ldomNode * baseElement;
+     ldomNode * lastBaseElement;
++    ldomNode * existingBaseElement;
+ 
+     lString32 headStyleText;
+     int headStyleState;
+@@ -3158,6 +3192,8 @@ public:
+     void setFragmentType( lString32 fragment_type=lString32::empty_str ) { fragmentType = fragment_type; }
+ 
+     void setCodeBase( lString32 filePath );
++    /// Fill an existing DocFragment placeholder rather than inserting a new fragment.
++    void setExistingBaseElement(ldomNode * node) { existingBaseElement = node; }
+     /// returns flags
+     virtual lUInt32 getFlags() { return parent->getFlags(); }
+     /// sets flags
+@@ -3219,7 +3255,7 @@ public:
+     ldomDocumentFragmentWriter( LVXMLParserCallback * parentWriter, lString32 baseTagName, lString32 baseTagReplacementName, lString32 fragmentFilePath )
+     : parent(parentWriter), baseTag(baseTagName), baseTagReplacement(baseTagReplacementName),
+     insideTag(false), styleDetectionState(0), pathSubstitutions(100), baseElement(NULL), lastBaseElement(NULL),
+-    headStyleState(0), insideHtmlTag(false)
++    existingBaseElement(NULL), headStyleState(0), insideHtmlTag(false)
+     {
+         setCodeBase( fragmentFilePath );
+     }
+diff --git a/crengine/src/epubfmt.cpp b/crengine/src/epubfmt.cpp
+index 9bb38635..cde250d5 100644
+--- a/crengine/src/epubfmt.cpp
++++ b/crengine/src/epubfmt.cpp
+@@ -75,6 +75,58 @@ public:
+ //    }
+ //}
+ 
++// Build a cache identity from ZIP central-directory metadata. This avoids
++// inflating or reading every chapter merely to compute the cache key. Per-entry
++// CRCs are stored in the central directory and are already checked when an
++// entry is decoded by the ZIP reader.
++static bool getEpubArchiveFingerprint(LVContainerRef arc, lUInt32 &fingerprint)
++{
++    if (arc.isNull())
++        return false;
++
++    const int count = arc->GetObjectCount();
++    if (count <= 0)
++        return false;
++
++    lUInt32 crc = 0;
++    // Domain-separate this fingerprint from KOReader's historical whole-file
++    // CRC key and leave room to evolve the central-directory key format.
++    static const char fingerprintTag[] = "KOReader EPUB ZIP fingerprint v1";
++    crc = lStr_crc32(crc, fingerprintTag, (int)(sizeof(fingerprintTag) - 1));
++    const lUInt32 objectCount = (lUInt32)count;
++    crc = lStr_crc32(crc, &objectCount, sizeof(objectCount));
++
++    for (int i = 0; i < count; ++i) {
++        const LVContainerItemInfo *info = arc->GetObjectInfo(i);
++        if (!info)
++            return false;
++
++        const lChar32 *name32 = info->GetName();
++        if (!name32)
++            return false;
++        lString8 name = UnicodeToUtf8(lString32(name32));
++        const lUInt32 nameLength = (lUInt32)name.length();
++        const lvsize_t size = info->GetSize();
++        const lUInt32 flags = info->GetFlags();
++        if (!info->HasCRC())
++            return false; // truncated/non-ZIP containers may not expose trusted CRC metadata
++        const lUInt32 entryCrc = info->GetCRC();
++        const lUInt8 isContainer = info->IsContainer() ? 1 : 0;
++
++        crc = lStr_crc32(crc, &nameLength, sizeof(nameLength));
++        if (nameLength)
++            crc = lStr_crc32(crc, name.c_str(), (int)nameLength);
++        crc = lStr_crc32(crc, &size, sizeof(size));
++        crc = lStr_crc32(crc, &flags, sizeof(flags));
++        crc = lStr_crc32(crc, &isContainer, sizeof(isContainer));
++        crc = lStr_crc32(crc, &entryCrc, sizeof(entryCrc));
++
++    }
++
++    fingerprint = crc ? crc : 1; // zero means "no CRC" in crengine.
++    return true;
++}
++
+ bool DetectEpubFormat( LVStreamRef stream )
+ {
+     LVContainerRef m_arc = LVOpenArchieve( stream );
+@@ -157,10 +209,8 @@ void ReadEpubNcxToc( ldomDocument * doc, ldomNode * mapRoot, LVTocItem * baseToc
+                     href = appender.convertHref(href);
+                     target = doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
+                 }
+-                // If still not found, let target be null (and lead us to page 0...), but allow
+-                // it to have children
+-                // (We might want to do as ReadEpubNavToc(), and report valid children target
+-                // to their parents or siblings that has none.)
++                // The chapter-level fallback above resolves to a permanent placeholder
++                // in progressive mode, so the target can be imported on navigation.
+             }
+         }
+         ldomXPointer ptr(target, 0);
+@@ -210,6 +260,17 @@ void ReadEpubNcxPageList( ldomDocument * doc, ldomNode * mapRoot, LVPageMap * pa
+         if ( href.empty() || href[0]!='#' )
+             continue;
+         ldomNode * target = doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
++        if (!target) {
++            lString32 chapterHref = DecodeHTMLUrlString(content->getAttributeValue("src"));
++            int hash = chapterHref.pos(U'#');
++            if (hash >= 0)
++                chapterHref = chapterHref.substr(0, hash);
++            if (!chapterHref.empty()) {
++                chapterHref = appender.convertHref(chapterHref);
++                if (!chapterHref.empty() && chapterHref[0] == '#')
++                    target = doc->getNodeById(doc->getAttrValueIndex(chapterHref.substr(1).c_str()));
++            }
++        }
+         if ( !target )
+             continue;
+         ldomXPointer ptr(target, 0);
+@@ -247,6 +308,21 @@ void ReadEpubNavToc( ldomDocument * doc, ldomNode * mapRoot, LVTocItem * baseToc
+                 href = appender.convertHref(href);
+                 if ( !href.empty() && href[0]=='#' ) {
+                     ldomNode * target = doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
++                    if (!target) {
++                        // In progressive mode the chapter placeholder exists,
++                        // but an anchor inside its not-yet-imported body does not.
++                        // Fall back to the stable chapter node instead of
++                        // dropping the TOC entry.
++                        lString32 chapterHref = DecodeHTMLUrlString(a->getAttributeValue("href"));
++                        int hash = chapterHref.pos(U'#');
++                        if (hash >= 0)
++                            chapterHref = chapterHref.substr(0, hash);
++                        if (!chapterHref.empty()) {
++                            chapterHref = appender.convertHref(chapterHref);
++                            if (!chapterHref.empty() && chapterHref[0] == '#')
++                                target = doc->getNodeById(doc->getAttrValueIndex(chapterHref.substr(1).c_str()));
++                        }
++                    }
+                     if ( target ) {
+                         ldomXPointer ptr(target, 0);
+                         tocItem = baseToc->addChild(title, ptr, lString32::empty_str);
+@@ -308,6 +384,17 @@ void ReadEpubNavPageMap( ldomDocument * doc, ldomNode * mapRoot, LVPageMap * pag
+                 href = appender.convertHref(href);
+                 if ( !href.empty() && href[0]=='#' ) {
+                     ldomNode * target = doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
++                    if (!target) {
++                        lString32 chapterHref = DecodeHTMLUrlString(a->getAttributeValue("href"));
++                        int hash = chapterHref.pos(U'#');
++                        if (hash >= 0)
++                            chapterHref = chapterHref.substr(0, hash);
++                        if (!chapterHref.empty()) {
++                            chapterHref = appender.convertHref(chapterHref);
++                            if (!chapterHref.empty() && chapterHref[0] == '#')
++                                target = doc->getNodeById(doc->getAttrValueIndex(chapterHref.substr(1).c_str()));
++                        }
++                    }
+                     if ( target ) {
+                         ldomXPointer ptr(target, 0);
+                         pageMap->addPage(title, ptr, lString32::empty_str);
+@@ -1291,16 +1378,501 @@ public:
+             }
+         }
+     }
++ };
++
++// A progressive EPUB keeps one placeholder DocFragment per spine item. The
++// placeholders preserve the DOM order and IDs used by cross-chapter links,
++// bookmarks and TOC entries while the chapter bodies are imported on demand.
++struct EpubProgressiveItem {
++    lString32 path;
++    lString32 mediaType;
++    lString32 id;
++    bool nonlinear;
++    bool is_xhtml;
++    bool isNavigation;
++    bool loaded;
++    EpubProgressiveItem() : nonlinear(false), is_xhtml(false), isNavigation(false), loaded(false) {}
+ };
+ 
++struct EpubProgressiveState {
++    LVContainerRef arc;
++    LVPtrVector<EpubProgressiveItem> items;
++    int nextIndex;
++    int lastBackwardAnchorIndex;
++    bool relaxedSpine;
++    EpubProgressiveState() : nextIndex(0), lastBackwardAnchorIndex(-1), relaxedSpine(true) {}
++};
++
++static void deleteEpubProgressiveState(void *ptr)
++{
++    delete static_cast<EpubProgressiveState *>(ptr);
++}
++
++static lString32 epubFragmentId(int index)
++{
++    return cs32("_doc_fragment_") + fmt::decimal(index);
++}
++
++static void clearEpubPlaceholder(ldomNode *placeholder)
++{
++    if (!placeholder)
++        return;
++    while (placeholder->getChildCount() > 0)
++        placeholder->removeLastChild();
++    // These wrapper attributes are populated from the chapter's <html>/<head>
++    // during parsing. Clear failed-attempt leftovers while preserving the
++    // stable id, source path, and NonLinear flag established by the spine.
++    const lUInt16 resetAttributes[] = { attr_T, attr_StyleSheet, attr_dir, attr_lang, attr_style, attr_class };
++    for (size_t i = 0; i < sizeof(resetAttributes) / sizeof(resetAttributes[0]); ++i) {
++        if (placeholder->hasAttribute(LXML_NS_NONE, resetAttributes[i]))
++            placeholder->setAttributeValue(LXML_NS_NONE, resetAttributes[i], U"");
++    }
++}
++
++static bool importEpubSpineItem(LVContainerRef arc,
++                                const EpubProgressiveItem &item,
++                                ldomDocumentWriter &writer,
++                                ldomDocumentFragmentWriter &appender,
++                                EmbeddedFontStyleParser &fontParser,
++                                bool relaxedSpine, ldomNode *existingPlaceholder)
++{
++    bool handled = false;
++    appender.setCodeBase(item.path);
++    appender.setNonLinearFlag(item.nonlinear);
++    appender.setFragmentType();
++    if (existingPlaceholder) {
++        clearEpubPlaceholder(existingPlaceholder);
++        appender.setExistingBaseElement(existingPlaceholder);
++    }
++
++    CRLog::debug("Checking EPUB fragment: %s", LCSTR(item.path));
++    LVStreamRef stream = arc->OpenStream(item.path.c_str(), LVOM_READ);
++    if (!stream.isNull()) {
++        lString32 base = item.path;
++        LVExtractLastPathElement(base);
++        LVHTMLParser parser(stream, &appender);
++        if (parser.CheckFormat() && parser.Parse() && appender.hasMetBaseTag()) {
++            handled = true;
++            fontParser.parse(base, appender.getHeadStyleText());
++        }
++        if (!handled && relaxedSpine) {
++            // SVG is allowed as an EPUB spine item. Match KOReader's existing
++            // wrapper path so it remains centered like a standalone SVG.
++            LVXMLParser svgparser(stream, &writer, false, false, true);
++            if (svgparser.CheckFormat()) {
++                if (existingPlaceholder) {
++                    clearEpubPlaceholder(existingPlaceholder);
++                    appender.setExistingBaseElement(existingPlaceholder);
++                }
++                appender.setFragmentType(U"SpineSvgWrapper");
++                stream->SetPos(0);
++                LVStreamRef mstream = LVCreateMemoryStream();
++                lString8 html("<html><body><autoBoxing style='text-align: center'>");
++                mstream->Write(html.c_str(), html.length(), NULL);
++                LVPumpStream(mstream.get(), stream.get());
++                html = "</autoBoxing></body></html>";
++                mstream->Write(html.c_str(), html.length(), NULL);
++                LVHTMLParser mparser(mstream, &appender);
++                if (mparser.Parse() && appender.hasMetBaseTag())
++                    handled = true;
++            }
++        }
++    }
++
++    if (!handled && relaxedSpine) {
++        CRLog::error("Document type is not XML/XHTML for fragment %s", LCSTR(item.path));
++        if (existingPlaceholder) {
++            clearEpubPlaceholder(existingPlaceholder);
++            appender.setExistingBaseElement(existingPlaceholder);
++        }
++        appender.setFragmentType(U"SpineItemUnsupported");
++        LVStreamRef mstream = LVCreateMemoryStream();
++        lString8 html;
++        html << "<html><body><pre>Failed handling EPUB spine item '";
++        html << UnicodeToUtf8(item.path);
++        html << "' (" << UnicodeToUtf8(item.mediaType) << ", ";
++        html << UnicodeToUtf8(item.id) << ").</pre></body></html>";
++        mstream->Write(html.c_str(), html.length(), NULL);
++        LVHTMLParser mparser(mstream, &appender);
++        handled = mparser.Parse() && appender.hasMetBaseTag();
++    }
++    return handled;
++}
++
++static int epubFragmentIndexFromXPointer(const lString32 &xpointer)
++{
++    int targetIndex = -1;
++    int marker = xpointer.pos(cs32("_doc_fragment_"));
++    if (marker >= 0) {
++        int pos = marker + 14;
++        while (pos < xpointer.length() && xpointer[pos] >= '0' && xpointer[pos] <= '9') {
++            if (targetIndex < 0) targetIndex = 0;
++            targetIndex = targetIndex * 10 + (xpointer[pos] - '0');
++            ++pos;
++        }
++    }
++    if (targetIndex < 0) {
++        int marker2 = xpointer.pos(cs32("DocFragment["));
++        if (marker2 >= 0) {
++            int pos = marker2 + 12;
++            int ordinal = 0;
++            bool hasDigit = false;
++            while (pos < xpointer.length() && xpointer[pos] >= '0' && xpointer[pos] <= '9') {
++                ordinal = ordinal * 10 + (xpointer[pos] - '0');
++                hasDigit = true;
++                ++pos;
++            }
++            if (hasDigit && ordinal > 0)
++                targetIndex = ordinal - 1;
++        }
++    }
++    return targetIndex;
++}
++
++static bool finishEpubProgressiveIfComplete(ldomDocument *document, EpubProgressiveState *state)
++{
++    if (!document || !state)
++        return false;
++    for (int i = 0; i < state->items.length(); ++i) {
++        if (!state->items[i]->loaded)
++            return false;
++    }
++    // Only a complete DOM may be written as KOReader's persistent cache.
++    document->setCacheWritingDisabled(false);
++    document->setCacheFileStale(true);
++    document->setEpubProgressiveState(NULL, NULL);
++    CRLog::info("EPUB progressive load: all spine items imported");
++    return true;
++}
++
++bool ldomDocument::hasMoreEpubFragments() const
++{
++#if BUILD_LITE!=1
++    EpubProgressiveState *state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++    if (!state)
++        return false;
++    for (int i = state->nextIndex; i < state->items.length(); ++i) {
++        if (!state->items[i]->loaded && !state->items[i]->nonlinear && !state->items[i]->isNavigation)
++            return true;
++    }
++    // Non-linear spine items (notes, annotations, appendices) are loaded only
++    // when a link targets them or an operation explicitly requests the whole
++    // document. Never make the normal reading flow import an unbounded tail of
++    // hidden material when the user reaches the final linear chapter.
++    return false;
++#else
++    return false;
++#endif
++}
++
++bool ldomDocument::hasUnloadedEpubFragments() const
++{
++#if BUILD_LITE!=1
++    EpubProgressiveState *state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++    if (!state)
++        return false;
++    for (int i = 0; i < state->items.length(); ++i) {
++        if (!state->items[i]->loaded)
++            return true;
++    }
++    return false;
++#else
++    return false;
++#endif
++}
++
++bool ldomDocument::loadEpubFragment(int index)
++{
++#if BUILD_LITE!=1
++    EpubProgressiveState *state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++    if (!state || index < 0 || index >= state->items.length())
++        return false;
++
++    EpubProgressiveItem *item = state->items[index];
++    if (item->loaded)
++        return true;
++
++    lString32 id = epubFragmentId(index);
++    ldomNode *placeholder = getElementById(id.c_str());
++    ldomNode *root = getRootNode();
++    ldomNode *body = root && root->getChildCount() > 0 ? root->getChildNode(0) : NULL;
++    if (!placeholder || !body) {
++        CRLog::error("EPUB progressive load: missing placeholder for spine item %d", index);
++        return false;
++    }
++
++    // Parse directly into the permanent placeholder. The document writer is in
++    // incremental mode so it must not reset the root, styles or existing nodes.
++    ldomDocumentWriter writer(this, body, true);
++    writer.OnStart(NULL);
++    ldomDocumentFragmentWriter appender(&writer, cs32("body"), cs32("DocFragment"), lString32::empty_str);
++    for (int i = 0; i < state->items.length(); ++i)
++        appender.addPathSubstitution(state->items[i]->path, epubFragmentId(i));
++
++    int fontsBefore = _fontList.length();
++    EmbeddedFontStyleParser fontParser(_fontList);
++    bool imported = importEpubSpineItem(state->arc, *item, writer, appender,
++                                        fontParser, state->relaxedSpine, placeholder);
++    writer.OnStop();
++    if (!imported) {
++        clearEpubPlaceholder(placeholder);
++        CRLog::error("EPUB progressive load: unable to populate spine item %d", index);
++        return false;
++    }
++
++    if (_fontList.length() != fontsBefore) {
++        unregisterEmbeddedFonts();
++        registerEmbeddedFonts();
++    }
++
++    // Mark as loaded only after the XHTML parser has populated the placeholder.
++    item->loaded = true;
++
++    // Initial/resume fragments may be loaded before the first render. Once the
++    // document is rendered, every later fragment is paginated in place.
++    if (_rendered) {
++        // A placeholder may have been visited by KOReader's own partial
++        // renderer while still empty. Invalidate that marker before rendering
++        // its newly imported content.
++        // Use a value guaranteed to differ from the current rendering hash;
++        // zero is not a safe sentinel because the hash itself may be zero.
++        _rendered_fragments.set(placeholder->getDataIndex(), ~_doc_rendering_hash);
++        if (!partialRender(placeholder)) {
++            // The DOM has already been populated. Never parse it a second time:
++            // retrying the same chapter would append duplicate nodes. Let the
++            // caller report this render failure, while the forward cursor can
++            // skip this now-populated item on its next attempt.
++            CRLog::error("EPUB progressive load: partial rendering failed for already imported spine item %d", index);
++            return false;
++        }
++    }
++
++    CRLog::info("EPUB progressive load: imported spine item %d/%d",
++                index + 1, state->items.length());
++    return true;
++#else
++    (void)index;
++    return false;
++#endif
++}
++
++bool ldomDocument::loadNextEpubFragment()
++{
++#if BUILD_LITE!=1
++    EpubProgressiveState *state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++    if (!state)
++        return false;
++
++    int index = -1;
++    while (state->nextIndex < state->items.length()) {
++        int candidate = state->nextIndex++;
++        EpubProgressiveItem *item = state->items[candidate];
++        if (!item->loaded && !item->nonlinear && !item->isNavigation) {
++            index = candidate;
++            break;
++        }
++    }
++
++    if (index >= 0) {
++        if (!loadEpubFragment(index)) {
++            // A corrupt or unreadable chapter must not be silently skipped by
++            // the forward cursor. Leave it as the next retry target so the
++            // caller can surface the failure instead of making later chapters
++            // appear to follow it directly.
++            state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++            if (state && !state->items[index]->loaded && state->nextIndex > index)
++                state->nextIndex = index;
++            return false;
++        }
++        state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++        if (!state)
++            return true;
++        finishEpubProgressiveIfComplete(this, state);
++        return true;
++    }
++
++    // The linear reading flow is complete. Leave unvisited non-linear items
++    // addressable through their pre-created placeholders; a note link or an
++    // explicit full-document operation will materialize them. This avoids a
++    // long synchronous burst at EndOfBook and correctly keeps cache writing
++    // disabled until every spine item is actually present.
++    finishEpubProgressiveIfComplete(this, state);
++    return false;
++#else
++    return false;
++#endif
++}
++
++bool ldomDocument::loadAllEpubFragments()
++{
++#if BUILD_LITE!=1
++    EpubProgressiveState *state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++    if (!state)
++        return true;
++
++    const int total = state->items.length();
++    for (int i = 0; i < total; ++i) {
++        state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++        if (!state)
++            return true;
++        if (!state->items[i]->loaded && !loadEpubFragment(i))
++            return false;
++    }
++
++    state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++    if (state)
++        finishEpubProgressiveIfComplete(this, state);
++    CRLog::info("EPUB progressive load: full document imported on demand");
++    return true;
++#else
++    return true;
++#endif
++}
++
++bool ldomDocument::isEpubProgressiveXPointer(const lString32 &xpointer) const
++{
++#if BUILD_LITE!=1
++    EpubProgressiveState *state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++    if (!state)
++        return false;
++    int targetIndex = epubFragmentIndexFromXPointer(xpointer);
++    return targetIndex >= 0 && targetIndex < state->items.length();
++#else
++    (void)xpointer;
++    return false;
++#endif
++}
++
++bool ldomDocument::loadEpubFragmentsForXPointer(const lString32 &xpointer)
++{
++#if BUILD_LITE!=1
++    EpubProgressiveState *state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++    if (!state)
++        return true;
++
++    int targetIndex = epubFragmentIndexFromXPointer(xpointer);
++    if (targetIndex < 0 || targetIndex >= state->items.length())
++        return true; // not a known EPUB fragment reference
++
++    // Do not import every chapter before a bookmark or TOC destination. Load
++    // only the destination chapter; untouched earlier/later placeholders stay
++    // valid and can be populated if the reader navigates to them later.
++    if (!loadEpubFragment(targetIndex))
++        return false;
++
++    state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++    if (!state)
++        return true;
++    // A jump into a linear chapter moves the forward cursor after that chapter;
++    // skipped chapters remain addressable and can be loaded when navigating back.
++    // A jump into a nonlinear note/endnote must not skip any linear chapters.
++    // A deliberate jump is a new navigation context. Clear the backward
++    // prefetch guard so returning to a previously visited chapter can still
++    // load its preceding chapter when the reader moves backwards again.
++    state->lastBackwardAnchorIndex = -1;
++    if (!state->items[targetIndex]->nonlinear) {
++        // Re-anchor forward reading after any TOC/history jump, including a
++        // jump backwards. Otherwise the old high-water cursor could skip
++        // unloaded chapters when the reader resumes turning pages forward.
++        state->nextIndex = targetIndex + 1;
++        while (state->nextIndex < state->items.length()
++                && (state->items[state->nextIndex]->loaded
++                    || state->items[state->nextIndex]->nonlinear
++                    || state->items[state->nextIndex]->isNavigation))
++            ++state->nextIndex;
++    }
++
++    finishEpubProgressiveIfComplete(this, state);
++    return true;
++#else
++    (void)xpointer;
++    return true;
++#endif
++}
++
++bool ldomDocument::loadPreviousEpubFragmentForXPointer(const lString32 &xpointer)
++{
++#if BUILD_LITE!=1
++    EpubProgressiveState *state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++    if (!state)
++        return false;
++
++    int anchorIndex = epubFragmentIndexFromXPointer(xpointer);
++    if (anchorIndex < 0 || anchorIndex >= state->items.length())
++        return false;
++    // Once a preceding chapter has contributed pages for this anchor, do not
++    // repeatedly prefetch the rest of the book while the reader is still
++    // moving through the current chapter. However, skip over empty/nonlinear
++    // spine entries in the same call: otherwise one empty front-matter item
++    // could block access to all actual content before it.
++    if (state->lastBackwardAnchorIndex == anchorIndex)
++        return false;
++
++    const int pageCountBefore = _doc_pages ? _doc_pages->length() : 0;
++    int loadedCount = 0;
++    int lastLoadedIndex = -1;
++    for (int i = anchorIndex - 1; i >= 0 && loadedCount < 16; --i) {
++        if (state->items[i]->loaded || state->items[i]->nonlinear || state->items[i]->isNavigation)
++            continue;
++        if (!loadEpubFragment(i))
++            return false;
++        ++loadedCount;
++        lastLoadedIndex = i;
++
++        // A real chapter has now extended the page list. Preserve this anchor
++        // until the user actually enters the newly available earlier content.
++        if (_doc_pages && _doc_pages->length() > pageCountBefore) {
++            state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++            if (state) {
++                state->lastBackwardAnchorIndex = anchorIndex;
++                finishEpubProgressiveIfComplete(this, state);
++            }
++            CRLog::info("EPUB progressive load: imported previous spine item %d", lastLoadedIndex + 1);
++            return true;
++        }
++    }
++
++    // If we reached the 16-item safety limit without adding pages, return true
++    // when work was done. The next backward movement may continue scanning.
++    if (loadedCount > 0) {
++        state = static_cast<EpubProgressiveState *>(_epubProgressiveState);
++        if (state)
++            finishEpubProgressiveIfComplete(this, state);
++        CRLog::info("EPUB progressive load: skipped %d empty/nonlinear earlier spine items", loadedCount);
++        return true;
++    }
++
++    state->lastBackwardAnchorIndex = anchorIndex;
++    return false;
++#else
++    (void)xpointer;
++    return false;
++#endif
++}
++
+ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCallback * progressCallback,
+             CacheLoadingCallback * formatCallback, bool metadataOnly,
+-            const elem_def_t * node_scheme, const attr_def_t * attr_scheme, const ns_def_t * ns_scheme )
++            const elem_def_t * node_scheme, const attr_def_t * attr_scheme, const ns_def_t * ns_scheme,
++            int initialSpineItems, bool useFastEpubCacheKey, bool * wasPartialLoaded )
+ {
++    if (wasPartialLoaded)
++        *wasPartialLoaded = false;
+     LVContainerRef arc = LVOpenArchieve( stream );
+     if ( arc.isNull() )
+         return false; // not a ZIP archive
+ 
++    if (!metadataOnly && useFastEpubCacheKey) {
++        lUInt32 archiveFingerprint = 0;
++        if (getEpubArchiveFingerprint(arc, archiveFingerprint)) {
++            m_doc->getProps()->setHex(DOC_PROP_FILE_CRC32, archiveFingerprint);
++            CRLog::info("Fast EPUB cache: fingerprinted ZIP central directory (no full-file CRC scan)");
++        } else {
++            // Unusual archives without entry CRC metadata use the safe fallback.
++            m_doc->getProps()->setHex(DOC_PROP_FILE_CRC32, stream->getcrc32());
++            CRLog::warn("Fast EPUB cache: central-directory CRC metadata unavailable; using full-file CRC");
++        }
++    }
++
+     // check root media type
+     lString32 rootfilePath = EpubGetRootFilePath(arc);
+     if ( rootfilePath.empty() )
+@@ -1762,7 +2334,11 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
+         }
+         CRLog::debug("opf: reading items done.");
+ 
+-        if ( look_at_cover_xhtml && !cover_xhtml_href.empty() ) {
++        // In progressive mode, do not parse a potentially huge first XHTML a
++        // second time just to discover an undeclared cover image. The initial
++        // reading import will parse it moments later; cover metadata explicitly
++        // declared in the package has already been handled above.
++        if ( look_at_cover_xhtml && !cover_xhtml_href.empty() && initialSpineItems <= 0 ) {
+             // No other cover found: look inside the cover xhtml fragment
+             lString32 cover_xhtml_path = LVCombinePaths(codeBase, cover_xhtml_href);
+             CRLog::info("EPUB cover xhtml page file: %s", LCSTR(cover_xhtml_path));
+@@ -1871,110 +2447,172 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
+         m_doc->registerEmbeddedFonts();
+     }
+ 
+-    // Build a single DOM from all the spine items (each contained in a <DocFragment> internal element)
++    // Build a single DOM from the EPUB spine. In progressive mode we import a
++    // small number of linear reading sections and reserve stable placeholders
++    // for every other spine item. This keeps all chapter IDs and cross-links
++    // valid while allowing later sections to be appended to this same document.
+     ldomDocumentFragmentWriter appender(&writer, cs32("body"), cs32("DocFragment"), lString32::empty_str );
+     writer.OnStart(NULL);
+     writer.OnTagOpenNoAttr(U"", U"body");
+     int fragmentCount = 0;
+     size_t spineItemsNb = spineItems.length();
+-    for ( size_t i=0; i<spineItemsNb; i++ ) {
++
++    // The navigation document is imported like any other spine item.
++    lString32 navPath;
++
++    // Count only actual reading chapters for the opening batch. EPUB3
++    // navigation documents are parsed independently to build the TOC.
++    size_t linearReadingItems = 0;
++    for (size_t i = 0; i < spineItemsNb; ++i) {
++        lString32 itemPath = LVCombinePaths(codeBase, spineItems[i]->href);
++        bool isNavigationDocument = !navPath.empty() && itemPath == navPath;
++        bool canImport = relaxed_spine || spineItems[i]->is_xhtml;
++        if (!isNavigationDocument && !spineItems[i]->nonlinear && canImport)
++            ++linearReadingItems;
++    }
++
++    // Progressive insertion requires the modern relaxed spine parser and the
++    // full (non-lite) renderer. If the book has no more linear content than the
++    // initial batch, use the normal complete importer instead of creating a
++    // partial DOM with little or no benefit.
++#if defined(BUILD_LITE) && BUILD_LITE == 1
++    bool progressiveRequested = false;
++#else
++    bool progressiveRequested = initialSpineItems > 0 && relaxed_spine;
++#endif
++    bool isPartialImport = progressiveRequested
++            && linearReadingItems > (size_t)initialSpineItems;
++
++    EpubProgressiveState *progressiveState = NULL;
++    if (isPartialImport) {
++        progressiveState = new EpubProgressiveState();
++        progressiveState->arc = m_arc;
++        progressiveState->relaxedSpine = relaxed_spine;
++        for (size_t i = 0; i < spineItemsNb; ++i) {
++            EpubProgressiveItem *item = new EpubProgressiveItem();
++            item->path = LVCombinePaths(codeBase, spineItems[i]->href);
++            item->mediaType = spineItems[i]->mediaType;
++            item->id = spineItems[i]->id;
++            item->nonlinear = spineItems[i]->nonlinear;
++            item->is_xhtml = spineItems[i]->is_xhtml;
++            item->isNavigation = !navPath.empty() && item->path == navPath;
++            bool canImport = relaxed_spine || item->is_xhtml;
++            item->loaded = !canImport || item->isNavigation;
++            progressiveState->items.add(item);
++        }
++        m_doc->setCacheWritingDisabled(true);
++        CRLog::info("EPUB fast-open: importing %d linear reading sections from %d spine items",
++                    initialSpineItems, (int)spineItemsNb);
++    }
++
++    // Register every spine path before parsing any XHTML. This is essential:
++    // links from an early chapter to a later chapter must already resolve to
++    // the final _doc_fragment_N even though the target body is still a stub.
++    for (size_t i = 0; i < spineItemsNb; ++i) {
+         if (relaxed_spine || spineItems[i]->is_xhtml) {
+-            // ldomDocumentFragmentWriter will get all id=, href=, src=... prefixed
+-            // with _doc_fragment_n, so they are unique in this single DOM.
+             lString32 name = LVCombinePaths(codeBase, spineItems[i]->href);
+-            lString32 subst = cs32("_doc_fragment_") + fmt::decimal(i);
+-            appender.addPathSubstitution( name, subst );
+-            //CRLog::trace("subst: %s => %s", LCSTR(name), LCSTR(subst));
++            lString32 subst = epubFragmentId((int)i);
++            appender.addPathSubstitution(name, subst);
+         }
+     }
++
++    // In progressive mode, create *all* spine placeholders before importing
++    // any chapter. Imported chapters must use these exact nodes too: letting
++    // the fragment writer auto-number only the chapters it parses would shift
++    // IDs whenever the spine contains a nav document, a nonlinear item, or an
++    // unsupported entry, breaking cross-chapter links and bookmarks.
++    if (progressiveState) {
++        for (size_t i = 0; i < spineItemsNb; ++i) {
++            EpubProgressiveItem *item = progressiveState->items[i];
++            lString32 fragmentId = epubFragmentId((int)i);
++            writer.OnTagOpen(U"", U"DocFragment");
++            writer.OnAttribute(U"", U"id", fragmentId.c_str());
++            writer.OnAttribute(U"", U"Source", item->path.c_str());
++            if (item->nonlinear)
++                writer.OnAttribute(U"", U"NonLinear", U"");
++            if (item->isNavigation)
++                writer.OnAttribute(U"", U"T", U"NavigationDocument");
++            writer.OnTagBody();
++            writer.OnTagClose(U"", U"DocFragment");
++        }
++    }
++
+     int lastProgressPercent = 5;
+-    for ( size_t i=0; i<spineItemsNb; i++ ) {
+-        if ( progressCallback ) {
+-            int percent = 5 + 95 * i / spineItemsNb;
+-            if ( percent > lastProgressPercent ) {
++    int importedLinearItems = 0;
++    int pendingItems = 0;
++    int firstPendingIndex = -1;
++
++    for (size_t i = 0; i < spineItemsNb; ++i) {
++        EpubProgressiveItem temporaryItem;
++        EpubProgressiveItem *item = progressiveState ? progressiveState->items[i] : &temporaryItem;
++        if (!progressiveState) {
++            item->path = LVCombinePaths(codeBase, spineItems[i]->href);
++            item->mediaType = spineItems[i]->mediaType;
++            item->id = spineItems[i]->id;
++            item->nonlinear = spineItems[i]->nonlinear;
++            item->is_xhtml = spineItems[i]->is_xhtml;
++            item->isNavigation = !navPath.empty() && item->path == navPath;
++        }
++
++        bool canImport = relaxed_spine || item->is_xhtml;
++        bool isNavigationDocument = item->isNavigation;
++        bool shouldImportNow = !progressiveState
++                || (!isNavigationDocument && !item->nonlinear && canImport
++                    && importedLinearItems < initialSpineItems);
++
++        if (progressCallback && shouldImportNow) {
++            int percent = 5 + 95 * (int)i / (int)spineItemsNb;
++            if (percent > lastProgressPercent) {
+                 progressCallback->OnLoadFileProgress(percent);
+                 lastProgressPercent = percent;
+             }
+         }
+-        if (relaxed_spine || spineItems[i]->is_xhtml) {
+-            lString32 name = LVCombinePaths(codeBase, spineItems[i]->href);
+-            {
+-                // We want to make sure all spineItems get a DocFragment made,
+-                // even if we don't support or fail parsing them: we let this
+-                // fact be known, and if we later fix/support their handling,
+-                // we won't be inserting a new DocFragment between existing
+-                // ones and get all xpointers (highlights, last page) invalid
+-                // because their DocFragment index has been shifted.
+-                bool handled = false;
+-                appender.setCodeBase( name );
+-                appender.setNonLinearFlag(spineItems[i]->nonlinear);
+-                appender.setFragmentType(); // unset
+-                CRLog::debug("Checking fragment: %s", LCSTR(name));
+-                LVStreamRef stream = m_arc->OpenStream(name.c_str(), LVOM_READ);
+-                if ( !stream.isNull() ) {
+-                    lString32 base = name;
+-                    LVExtractLastPathElement(base);
+-                    //CRLog::trace("base: %s", LCSTR(base));
+-                    LVHTMLParser parser(stream, &appender);
+-                    if ( parser.CheckFormat() && parser.Parse() && appender.hasMetBaseTag() ) {
+-                        // CheckFormat() is not perfect (the two bytes "ul" in some encrypted stream
+-                        // will get CheckFormat() to succeed) and Parse() won't complain.
+-                        // Checking hasMetBaseTag() ensures we have met a <body> and that
+-                        // a <DocFragment> has been added into the DOM.
+-                        handled = true;
+-                        fragmentCount++;
+-                        // We may also meet @font-face in the html <head><style>
+-                        lString8 headCss = appender.getHeadStyleText();
+-                        //CRLog::trace("style: %s", headCss.c_str());
+-                        styleParser.parse(base, headCss);
+-                    }
+-                    if ( !handled && relaxed_spine ) {
+-                        // SVG are allowed in the <spine>
+-                        LVXMLParser svgparser(stream, &writer, false, false, true);
+-                        if (svgparser.CheckFormat()) {
+-                            appender.setFragmentType(U"SpineSvgWrapper");
+-                            // Alas, we can't easily have this svgparser drive writer or appender
+-                            // after we would ourselve OnTagOpen(body/html/div) as the parser would
+-                            // autoclose everything...
+-                            // SVGs in the spine are rare, so let's not hack these parser/writers,
+-                            // and get ugly and build some HTML as string that we will fed as
+-                            // a stream to a HTMLParser.
+-                            stream->SetPos(0);
+-                            LVStreamRef mstream = LVCreateMemoryStream();
+-                            // Make the SVG image horizontally centered (as for standalone SVG
+-                            // image documents, see top of ldomNode::initNodeRendMethod()).
+-                            lString8 s("<html><body><autoBoxing style='text-align: center'>");
+-                            mstream->Write(s.c_str(), s.length(), NULL);
+-                            LVPumpStream(mstream.get(), stream.get());
+-                            s = "</autoBoxing></body></html>";
+-                            mstream->Write(s.c_str(), s.length(), NULL);
+-                            LVHTMLParser mparser(mstream, &appender);
+-                            mparser.Parse();
+-                            handled = true;
+-                            fragmentCount++;
+-                        }
+-                    }
+-                }
+-                if ( !handled && relaxed_spine ) {
+-                    CRLog::error("Document type is not XML/XHTML for fragment %s", LCSTR(name));
+-                    appender.setFragmentType(U"SpineItemUnsupported");
+-                    // Create a dummy DocFragment with info about what we couldn't handle
+-                    LVStreamRef mstream = LVCreateMemoryStream();
+-                    lString8 s;
+-                    s << "<html><body><pre>Failed handling EPUB spine item '";
+-                    s << UnicodeToUtf8(name);
+-                    s << "' (";
+-                    s << UnicodeToUtf8(spineItems[i]->mediaType);
+-                    s << ", ";
+-                    s << UnicodeToUtf8(spineItems[i]->id);
+-                    s << ").";
+-                    s << "</pre></body></html>";
+-                    mstream->Write(s.c_str(), s.length(), NULL);
+-                    LVHTMLParser mparser(mstream, &appender);
+-                    mparser.Parse();
+-                    fragmentCount++;
++
++        if (shouldImportNow && canImport) {
++            ldomNode *placeholder = NULL;
++            if (progressiveState) {
++                lString32 fragmentId = epubFragmentId((int)i);
++                placeholder = m_doc->getElementById(fragmentId.c_str());
++                if (!placeholder) {
++                    CRLog::error("EPUB progressive load: missing initial placeholder for spine item %d", (int)i);
+                 }
+             }
++            bool handled = importEpubSpineItem(m_arc, *item, writer, appender,
++                                               styleParser, relaxed_spine, placeholder);
++            if (handled) {
++                ++fragmentCount;
++                if (progressiveState)
++                    item->loaded = true;
++                if (progressiveState && !isNavigationDocument && !item->nonlinear && canImport)
++                    ++importedLinearItems;
++            }
++        }
++
++        if (progressiveState && !item->loaded) {
++            ++pendingItems;
++            if (firstPendingIndex < 0)
++                firstPendingIndex = (int)i;
++        }
++    }
++
++    if (progressiveState) {
++        if (pendingItems > 0 && fragmentCount > 0) {
++            progressiveState->nextIndex = firstPendingIndex;
++            // Keep a forward cursor at the first still-empty item.
++            while (progressiveState->nextIndex < progressiveState->items.length()
++                    && (progressiveState->items[progressiveState->nextIndex]->loaded
++                        || progressiveState->items[progressiveState->nextIndex]->nonlinear
++                        || progressiveState->items[progressiveState->nextIndex]->isNavigation))
++                ++progressiveState->nextIndex;
++            m_doc->setEpubProgressiveState(progressiveState, deleteEpubProgressiveState);
++            CRLog::info("EPUB progressive mode: %d fragments pending; %d imported initially",
++                        pendingItems, importedLinearItems);
++        } else {
++            // Do not expose an incomplete DOM as a complete document/cache.
++            // The normal validation below will reject an empty initial import.
++            m_doc->setCacheWritingDisabled(false);
++            delete progressiveState;
++            progressiveState = NULL;
+         }
+     }
+ 
+@@ -2180,6 +2818,9 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
+         return false;
+     }
+ 
++    if (wasPartialLoaded && isPartialImport)
++        *wasPartialLoaded = true;
++
+ #if 0
+     // set stylesheet
+     //m_doc->getStyleSheet()->clear();
+diff --git a/crengine/src/lvdocview.cpp b/crengine/src/lvdocview.cpp
+index 0deb8c0c..40bb3b21 100644
+--- a/crengine/src/lvdocview.cpp
++++ b/crengine/src/lvdocview.cpp
+@@ -3142,7 +3142,10 @@ void LVDocView::Render(int dx, int dy, LVRendPageList * pages) {
+ 		updateSelections();
+ 		CRLog::debug("Render is finished");
+ 
+-		if (!m_swapDone) {
++		// Never attempt to persist a progressive DOM while some EPUB chapters
++		// are still placeholders. Keep m_swapDone unset so the normal cache
++		// attempt can happen after the final chapter has been imported.
++		if (!m_swapDone && !m_doc->hasUnloadedEpubFragments()) {
+ 			int fs = m_doc_props->getIntDef(DOC_PROP_FILE_SIZE, 0);
+ 			int mfs = m_props->getIntDef(PROP_MIN_FILE_SIZE_TO_CACHE,
+ 					DOCUMENT_CACHING_SIZE_THRESHOLD);
+@@ -3464,6 +3467,10 @@ bool LVDocView::goLink(lString32 link, bool savePos) {
+ 		}
+ 		return false; // only internal links supported (started with #)
+ 	}
++    // Internal EPUB links may point to anchors in a chapter that is still a
++    // placeholder. Populate that chapter before resolving the anchor ID.
++    if (m_doc && !loadEpubFragmentsForXPointer(link))
++        return false;
+ 	link = link.substr(1, link.length() - 1);
+ 	lUInt32 id = m_doc->getAttrValueIndex(link.c_str());
+ 	ldomNode * dest = m_doc->getNodeById(id);
+@@ -3548,6 +3555,8 @@ bool LVDocView::navigateTo(lString32 historyPath) {
+ 	}
+ 	if (path.empty())
+ 		return false;
++	if (m_doc && !loadEpubFragmentsForXPointer(path))
++		return false;
+ 	ldomXPointer bookmark = m_doc->createXPointer(path);
+ 	if (bookmark.isNull())
+ 		return false;
+@@ -4157,7 +4166,9 @@ static void FileToArcProps(CRPropRef props) {
+ }
+ 
+ /// load document from file
+-bool LVDocView::LoadDocument(const lChar32 * fname, bool metadataOnly) {
++bool LVDocView::LoadDocument(const lChar32 * fname, bool metadataOnly, int initialSpineItems, bool useFastEpubCacheKey, bool * wasPartialLoaded) {
++	if (wasPartialLoaded)
++		*wasPartialLoaded = false;
+ 	if (!fname || !fname[0])
+ 		return false;
+ 
+@@ -4205,10 +4216,17 @@ bool LVDocView::LoadDocument(const lChar32 * fname, bool metadataOnly) {
+ 		m_doc_props->setString(DOC_PROP_FILE_SIZE, lString32::itoa(
+ 				(int) stream->GetSize()));
+ 		m_doc_props->setString(DOC_PROP_FILE_NAME, arcItemPathName);
+-		if (!metadataOnly)
+-			m_doc_props->setHex(DOC_PROP_FILE_CRC32, stream->getcrc32());
+-		// loading document
+-		if (LoadDocument(stream, metadataOnly)) {
++        if (!metadataOnly) {
++            lString32 lowerArcItemPath = lString32(arcItemPathName).lowercase();
++            bool fastEpubEntry = useFastEpubCacheKey
++                    && (lowerArcItemPath.endsWith(U".epub") || lowerArcItemPath.endsWith(U".kepub"));
++            if (fastEpubEntry)
++                m_doc_props->setHex(DOC_PROP_FILE_CRC32, 0); // set from inner ZIP metadata below
++            else
++                m_doc_props->setHex(DOC_PROP_FILE_CRC32, stream->getcrc32());
++        }
++        // loading document
++        if (LoadDocument(stream, metadataOnly, initialSpineItems, useFastEpubCacheKey, wasPartialLoaded)) {
+ 			m_filename = lString32(fname);
+ 			m_stream.Clear();
+ 			return true;
+@@ -4252,10 +4270,16 @@ bool LVDocView::LoadDocument(const lChar32 * fname, bool metadataOnly) {
+     m_doc_props->setString(DOC_PROP_FILE_NAME, fn);
+ 	m_doc_props->setString(DOC_PROP_FILE_SIZE, lString32::itoa(
+ 			(int) stream->GetSize()));
+-	if (!metadataOnly)
+-		m_doc_props->setHex(DOC_PROP_FILE_CRC32, stream->getcrc32());
+-
+-	if (LoadDocument(stream, metadataOnly)) {
++    if (!metadataOnly) {
++        lString32 lowerFileName = fn.lowercase();
++        bool fastEpubFile = useFastEpubCacheKey
++                && (lowerFileName.endsWith(U".epub") || lowerFileName.endsWith(U".kepub"));
++        if (fastEpubFile)
++            m_doc_props->setHex(DOC_PROP_FILE_CRC32, 0); // set from ZIP metadata by ImportEpubDocument
++        else
++            m_doc_props->setHex(DOC_PROP_FILE_CRC32, stream->getcrc32());
++    }
++	if (LoadDocument(stream, metadataOnly, initialSpineItems, useFastEpubCacheKey, wasPartialLoaded)) {
+ 		m_filename = lString32(fname);
+ 		m_stream.Clear();
+ 
+@@ -4407,8 +4431,9 @@ void LVDocView::createDefaultDocument(lString32 title, lString32 message) {
+ }
+ 
+ /// load document from stream
+-bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly) {
+-
++bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly, int initialSpineItems, bool useFastEpubCacheKey, bool * wasPartialLoaded) {
++	if (wasPartialLoaded)
++		*wasPartialLoaded = false;
+ 
+ 	m_swapDone = false;
+ 
+@@ -4486,7 +4511,11 @@ bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly) {
+             updateDocStyleSheet();
+             // See epubfmt.cpp's ExtractCoverFilenameFromCoverPageFragment()
+             // for why we need to pass fb2_elem_table and such.
+-            bool res = ImportEpubDocument( m_stream, m_doc, m_callback, this, metadataOnly, fb2_elem_table, fb2_attr_table, fb2_ns_table );
++			bool epubPartialLoaded = false;
++			bool res = ImportEpubDocument( m_stream, m_doc, m_callback, this, metadataOnly,
++					fb2_elem_table, fb2_attr_table, fb2_ns_table, initialSpineItems, useFastEpubCacheKey, &epubPartialLoaded );
++			if (wasPartialLoaded)
++				*wasPartialLoaded = epubPartialLoaded;
+ 			if ( !res ) {
+ 				setDocFormat( doc_format_none );
+                 createDefaultDocument( cs32("ERROR: Error reading EPUB format"), cs32("Cannot open document") );
+@@ -4515,6 +4544,13 @@ bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly) {
+ 			}
+ 		}
+ 
++        // The fast EPUB path defers the file CRC until the EPUB importer can
++        // derive a cache fingerprint from the ZIP central directory. If a
++        // file merely has an .epub/.kepub extension but is not actually EPUB,
++        // restore the normal full-file CRC before trying other format readers.
++        if (useFastEpubCacheKey)
++            m_doc_props->setHex(DOC_PROP_FILE_CRC32, m_stream->getcrc32());
++
+         if( DetectFb3Format(m_stream) ) {
+             CRLog::info("FB3 format detected");
+             createEmptyDocument();
+@@ -5344,10 +5380,109 @@ void LVDocView::swapToCache() {
+     m_swapDone = true;
+ }
+ 
+-bool LVDocView::LoadDocument(const char * fname, bool metadataOnly) {
++void LVDocView::trySwapCompletedEpubToCache() {
++    LVLock lock(getMutex());
++    if (!m_doc || !m_is_rendered || m_swapDone || m_doc->hasUnloadedEpubFragments())
++        return;
++
++    int file_size = m_doc_props->getIntDef(DOC_PROP_FILE_SIZE, 0);
++    int min_size = m_props->getIntDef(PROP_MIN_FILE_SIZE_TO_CACHE,
++                                      DOCUMENT_CACHING_SIZE_THRESHOLD);
++    if (file_size < min_size)
++        return;
++
++    // Match the normal post-render cache path: create the cache promptly, then
++    // let KOReader's existing idle/updateMap machinery serialize the remaining
++    // document data in bounded chunks.
++    CRTimerUtil timeout(100);
++    ContinuousOperationResult result = swapToCache(timeout);
++    if (result != CR_ERROR)
++        m_swapDone = true;
++}
++
++bool LVDocView::hasMoreEpubFragments() {
++    LVLock lock(getMutex());
++    return m_doc && m_doc->hasMoreEpubFragments();
++}
++
++bool LVDocView::hasUnloadedEpubFragments() {
++    LVLock lock(getMutex());
++    return m_doc && m_doc->hasUnloadedEpubFragments();
++}
++
++bool LVDocView::isEpubProgressiveXPointer(const lString32 &xpointer) {
++    LVLock lock(getMutex());
++    return m_doc && m_doc->isEpubProgressiveXPointer(xpointer);
++}
++
++bool LVDocView::loadNextEpubFragment() {
++    bool loaded = false;
++    bool completed = false;
++    {
++        LVLock lock(getMutex());
++        if (!m_doc)
++            return false;
++        bool had_unloaded = m_doc->hasUnloadedEpubFragments();
++        loaded = m_doc->loadNextEpubFragment();
++        completed = loaded && had_unloaded && !m_doc->hasUnloadedEpubFragments();
++    }
++    if (completed)
++        trySwapCompletedEpubToCache();
++    return loaded;
++}
++
++bool LVDocView::loadAllEpubFragments() {
++    bool loaded = false;
++    bool completed = false;
++    {
++        LVLock lock(getMutex());
++        if (!m_doc)
++            return false;
++        bool had_unloaded = m_doc->hasUnloadedEpubFragments();
++        loaded = m_doc->loadAllEpubFragments();
++        completed = loaded && had_unloaded && !m_doc->hasUnloadedEpubFragments();
++    }
++    if (completed)
++        trySwapCompletedEpubToCache();
++    return loaded;
++}
++
++bool LVDocView::loadEpubFragmentsForXPointer(const lString32 &xpointer) {
++    bool loaded = false;
++    bool completed = false;
++    {
++        LVLock lock(getMutex());
++        if (!m_doc)
++            return false;
++        bool had_unloaded = m_doc->hasUnloadedEpubFragments();
++        loaded = m_doc->loadEpubFragmentsForXPointer(xpointer);
++        completed = loaded && had_unloaded && !m_doc->hasUnloadedEpubFragments();
++    }
++    if (completed)
++        trySwapCompletedEpubToCache();
++    return loaded;
++}
++
++bool LVDocView::loadPreviousEpubFragmentForXPointer(const lString32 &xpointer) {
++    bool loaded = false;
++    bool completed = false;
++    {
++        LVLock lock(getMutex());
++        if (!m_doc)
++            return false;
++        bool had_unloaded = m_doc->hasUnloadedEpubFragments();
++        loaded = m_doc->loadPreviousEpubFragmentForXPointer(xpointer);
++        completed = loaded && had_unloaded && !m_doc->hasUnloadedEpubFragments();
++    }
++    if (completed)
++        trySwapCompletedEpubToCache();
++    return loaded;
++}
++
++bool LVDocView::LoadDocument(const char * fname, bool metadataOnly, int initialSpineItems, bool useFastEpubCacheKey, bool * wasPartialLoaded) {
+ 	if (!fname || !fname[0])
+ 		return false;
+-	return LoadDocument(LocalToUnicode(lString8(fname)).c_str(), metadataOnly);
++	return LoadDocument(LocalToUnicode(lString8(fname)).c_str(), metadataOnly, initialSpineItems, useFastEpubCacheKey, wasPartialLoaded);
+ }
+ 
+ /// returns XPointer to middle paragraph of current page
+diff --git a/crengine/src/lvpagesplitter.cpp b/crengine/src/lvpagesplitter.cpp
+index 7aba9f60..31ea0215 100644
+--- a/crengine/src/lvpagesplitter.cpp
++++ b/crengine/src/lvpagesplitter.cpp
+@@ -1479,6 +1479,12 @@ bool LVRendPageInfo::deserialize( SerialBuf & buf )
+ 
+ void LVRendPageList::replacePages(int old_y, int old_h, LVRendPageList * pages, int next_pages_shift_y)
+ {
++    // Partial rendering may add a nonlinear EPUB flow after the initial page
++    // list was built. Preserve that state so KOReader keeps using its flow-aware
++    // page navigation and visible-page calculations.
++    if (pages->hasNonLinearFlows())
++        has_nonlinear_flows = true;
++
+     int remove_idx = -1;
+     int remove_count = 0;
+     int insert_idx = -1;
+diff --git a/crengine/src/lvstream.cpp b/crengine/src/lvstream.cpp
+index 00bfa702..294a106b 100644
+--- a/crengine/src/lvstream.cpp
++++ b/crengine/src/lvstream.cpp
+@@ -2830,10 +2830,10 @@ public:
+                 if (extraPosOffset >= 0)
+                     fileOffset = zip64ExtInfo->getField64(extraPosOffset);
+             }
+-            item->SetItemInfo(fName.c_str(), fileUnpSize, ZipHeader.getAttr() & 0x3f, ZipHeader.CRC);
++            item->SetItemInfo(fName.c_str(), fileUnpSize, ZipHeader.getAttr() & 0x3f, ZipHeader.CRC, false, !truncated);
+             item->SetSrc(fileOffset, filePackSize, ZipHeader.Method);
+ #else
+-            item->SetItemInfo(fName.c_str(), ZipHeader.UnpSize, ZipHeader.getAttr() & 0x3f, ZipHeader.CRC);
++            item->SetItemInfo(fName.c_str(), ZipHeader.UnpSize, ZipHeader.getAttr() & 0x3f, ZipHeader.CRC, false, !truncated);
+             item->SetSrc(ZipHeader.getOffset(), ZipHeader.PackSize, ZipHeader.Method);
+ #endif
+             Add(item);
+diff --git a/crengine/src/lvtinydom.cpp b/crengine/src/lvtinydom.cpp
+index 0ef7ac23..05c8c046 100644
+--- a/crengine/src/lvtinydom.cpp
++++ b/crengine/src/lvtinydom.cpp
+@@ -2392,6 +2392,7 @@ tinyNodeCollection::tinyNodeCollection()
+ , _cacheFile(NULL)
+ , _cacheFileStale(true)
+ , _cacheFileLeaveAsDirty(false)
++, _cacheWritingDisabled(false)
+ , _mapped(false)
+ , _maperror(false)
+ , _mapSavingStage(0)
+@@ -2438,6 +2439,7 @@ tinyNodeCollection::tinyNodeCollection( tinyNodeCollection & v )
+ , _cacheFile(NULL)
+ , _cacheFileStale(true)
+ , _cacheFileLeaveAsDirty(false)
++, _cacheWritingDisabled(v._cacheWritingDisabled)
+ , _mapped(false)
+ , _maperror(false)
+ , _mapSavingStage(0)
+@@ -2556,7 +2558,7 @@ bool tinyNodeCollection::openCacheFile()
+ 
+ bool tinyNodeCollection::swapToCacheIfNecessary()
+ {
+-    if ( !_cacheFile || _mapped || _maperror)
++    if ( _cacheWritingDisabled || !_cacheFile || _mapped || _maperror)
+         return false;
+     return createCacheFile();
+     //return swapToCache();
+@@ -2564,6 +2566,8 @@ bool tinyNodeCollection::swapToCacheIfNecessary()
+ 
+ bool tinyNodeCollection::createCacheFile()
+ {
++    if ( _cacheWritingDisabled )
++        return false;
+     if ( _cacheFile )
+         return true;
+     CacheFile * f = new CacheFile(_DOMVersionRequested);
+@@ -3932,11 +3936,15 @@ ldomDocument::ldomDocument()
+ , _doc_rendering_hash(0)
+ , _rerendering_delayed(false)
+ , _partial_rerendering_enabled(false)
++, _partial_rerendering_usable_left_overflow(0)
++, _partial_rerendering_usable_right_overflow(0)
+ , _partial_rerenderings_count(0)
+ , _partial_rerendering_fake_node_style_hash(0)
+ , _rendered_fragments(16)
+ , _doc_pages(NULL)
+ #endif
++, _epubProgressiveState(NULL)
++, _epubProgressiveStateDeleter(NULL)
+ , lists(100)
+ {
+     _docIndex = ldomNode::registerDocument(this);
+@@ -3983,12 +3991,16 @@ ldomDocument::ldomDocument( ldomDocument & doc )
+ , _screen_width(doc._screen_width)
+ , _rerendering_delayed(false)
+ , _partial_rerendering_enabled(false)
++, _partial_rerendering_usable_left_overflow(0)
++, _partial_rerendering_usable_right_overflow(0)
+ , _partial_rerenderings_count(0)
+ , _partial_rerendering_fake_node_style_hash(0)
+ , _rendered_fragments(16)
+ , _doc_pages(NULL)
+ #endif
+ , _container(doc._container)
++, _epubProgressiveState(NULL)
++, _epubProgressiveStateDeleter(NULL)
+ , lists(100)
+ {
+     _docIndex = ldomNode::registerDocument(this);
+@@ -4974,6 +4986,11 @@ void ldomDocument::printWarning(const char * msg, int warning_id) {
+ 
+ ldomDocument::~ldomDocument()
+ {
++    if (_epubProgressiveState && _epubProgressiveStateDeleter) {
++        _epubProgressiveStateDeleter(_epubProgressiveState);
++        _epubProgressiveState = NULL;
++        _epubProgressiveStateDeleter = NULL;
++    }
+ #if BUILD_LITE!=1
+     updateMap(); // NOLINT: Call to virtual function during destruction
+     // Our cache of LFormattedTextRefs may have some with a non-null LVFontRef
+@@ -5439,6 +5456,16 @@ bool ldomDocument::partialRender( ldomNode * node ) {
+     _renderedBlockCache.reduceSize(1); // Reduce size to save some checking and trashing time
+     LVRendPageList newpages;
+     LVRendPageContext context( &newpages, _page_height, _def_font->getSize() );
++    // A nonlinear spine item may be imported after other nonlinear items.
++    // Keep flow IDs unique across separately rendered fragments.
++    if (_doc_pages) {
++        int maxFlow = 0;
++        for (int i = 0; i < _doc_pages->length(); ++i) {
++            if ((*_doc_pages)[i]->flow > maxFlow)
++                maxFlow = (*_doc_pages)[i]->flow;
++        }
++        context.setMaxFlow(maxFlow);
++    }
+     renderBlockElement( context, node, 0, base_y, _page_width, _partial_rerendering_usable_left_overflow, _partial_rerendering_usable_right_overflow);
+     _renderedBlockCache.restoreSize(); // Restore original cache size
+     context.Finalize(); // build the new pages
+@@ -5497,7 +5524,13 @@ bool ldomDocument::partialRender( ldomNode * node ) {
+     // with the one we just build.
+     if ( _doc_pages ) {
+         _doc_pages->replacePages(base_y, orig_h, &newpages, next_fragments_shift_y);
++        // Keep the serialized page map in sync with the live page list. This is
++        // also used by the reader's page-number and page-cache code.
++        _pagesData.reset();
++        _doc_pages->serialize(_pagesData);
+     }
++    m_toc.invalidatePageNumbers();
++    m_pagemap.invalidatePageInfo();
+ 
+     _partial_rerenderings_count++;
+     return true;
+@@ -5678,6 +5711,14 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
+         updateRenderContext();
+         _pagesData.reset();
+         pages->serialize( _pagesData );
++        // Progressive EPUB loading appends into pre-created DocFragment nodes.
++        // Keep the current page list reachable so partialRender() can replace
++        // the page range of a chapter without rerendering the whole document.
++        if (getEpubProgressiveState()) {
++            _doc_pages = pages;
++            _partial_rerendering_usable_left_overflow = usable_left_overflow;
++            _partial_rerendering_usable_right_overflow = usable_right_overflow;
++        }
+         _renderedBlockCache.restoreSize(); // Restore original cache size
+ 
+         if ( _nodeDisplayStyleHashInitial == NODE_DISPLAY_STYLE_HASH_UNINITIALIZED ) {
+@@ -6082,6 +6123,36 @@ ldomElementWriter::ldomElementWriter(ldomDocument * document, lUInt16 nsid, lUIn
+     //logfile << "}";
+ }
+ 
++// Construct a writer frame around an existing DOM element. Used only while
++// filling a pre-created EPUB DocFragment placeholder.
++ldomElementWriter::ldomElementWriter(ldomDocument * document, ldomNode * existingElement, ldomElementWriter * parent)
++    : _parent(parent), _document(document), _element(existingElement), _tocItem(NULL),
++      _isBlock(true), _isSection(false), _stylesheetIsSet(false), _bodyEnterCalled(false),
++      _pseudoElementAfterChildIndex(-1)
++{
++    lUInt16 id = existingElement ? existingElement->getNodeId() : 0;
++    _typeDef = _document->getElementTypePtr(id);
++    _flags = 0;
++    if ((_typeDef && _typeDef->white_space >= css_ws_pre_line) || (_parent && (_parent->getFlags() & TXTFLG_PRE)))
++        _flags |= TXTFLG_PRE;
++    if (_typeDef)
++        _isBlock = _typeDef->display > css_d_inline && _typeDef->display != css_d_none;
++    _isSection = id == el_section;
++#if MATHML_SUPPORT==1
++    _insideMathML = (_parent && _parent->_insideMathML) || (id == el_math && _document->isDefStyleSet());
++#endif
++    _allowText = _typeDef ? _typeDef->allow_text : (_parent ? true : false);
++    _stripLeadingNewlineChar = id == el_pre || id == el_textarea;
++    _insideSVG = (_parent && _parent->_insideSVG) || (id == el_svg);
++    if (_insideSVG) {
++        _flags |= TXTFLG_CASE_SENSITIVE_TAGS_ATTRS;
++        _allowText = id == el_style || id == el_text || id == el_tspan || id == el_textPath ||
++                     id == el_title || id == el_desc || id == el_metadata;
++        if (_allowText)
++            _flags |= TXTFLG_PRE;
++    }
++}
++
+ lUInt32 ldomElementWriter::getFlags()
+ {
+     return _flags;
+@@ -9153,7 +9224,10 @@ void ldomDocumentWriter::OnStart(LVFileFormatParser * parser)
+         //CRLog::trace( "ldomDocumentWriter() : header only, tag id=%d", _stopTagId );
+     }
+     LVXMLParserCallback::OnStart( parser );
+-    _currNode = new ldomElementWriter(_document, 0, 0, NULL);
++    if (_existingRoot)
++        _currNode = new ldomElementWriter(_document, _existingRoot, NULL);
++    else
++        _currNode = new ldomElementWriter(_document, 0, 0, NULL);
+ }
+ 
+ void ldomDocumentWriter::OnStop()
+@@ -9315,11 +9389,30 @@ ldomNode * ldomDocumentWriter::OnTagOpen( const lChar32 * nsname, const lChar32
+     return _currNode->getElement();
+ }
+ 
++ldomNode * ldomDocumentWriter::OnTagOpenExistingNode(ldomNode * node)
++{
++    if (!_currNode || !node)
++        return NULL;
++    _currNode = new ldomElementWriter(_document, node, _currNode);
++    _flags = _currNode->getFlags();
++    return _currNode->getElement();
++}
++
+ ldomDocumentWriter::~ldomDocumentWriter()
+ {
+     while (_currNode)
+         _currNode = pop( _currNode, _currNode->getElement()->getNodeId() );
+ #if BUILD_LITE!=1
++    if (_incremental) {
++        // The document has already been rendered. Clearing/reinitializing the
++        // root here would invalidate every fragment we are trying to preserve.
++        // Still restore the stylesheet stack exactly as the normal writer does:
++        // each imported chapter may have pushed its own embedded head styles.
++        if (_popStyleOnFinish)
++            _document->getStyleSheet()->pop();
++        _document->_parsing = false;
++        return;
++    }
+     if ( _document->isDefStyleSet() ) {
+         if ( _popStyleOnFinish )
+             // pop any added styles to the original stylesheet so we get
+@@ -9526,7 +9619,9 @@ void ldomDocumentWriter::OnEncoding( const lChar32 *, const lChar32 *)
+ }
+ 
+ ldomDocumentWriter::ldomDocumentWriter(ldomDocument * document, bool headerOnly)
+-    : _document(document), _currNode(NULL), _errFlag(false), _headerOnly(headerOnly), _popStyleOnFinish(false), _flags(0), _inHeadStyle(false)
++    : _document(document), _currNode(NULL), _errFlag(false), _headerOnly(headerOnly),
++      _popStyleOnFinish(false), _incremental(false), _existingRoot(NULL), _nextExistingNode(NULL),
++      _flags(0), _inHeadStyle(false)
+ {
+     _headStyleText.clear();
+     _stylesheetLinks.clear();
+@@ -9545,6 +9640,20 @@ ldomDocumentWriter::ldomDocumentWriter(ldomDocument * document, bool headerOnly)
+     //CRLog::trace("ldomDocumentWriter() headerOnly=%s", _headerOnly?"true":"false");
+ }
+ 
++ldomDocumentWriter::ldomDocumentWriter(ldomDocument * document, ldomNode * existingRoot, bool incremental)
++    : _document(document), _currNode(NULL), _errFlag(false), _headerOnly(false),
++      _popStyleOnFinish(false), _incremental(incremental), _existingRoot(existingRoot), _nextExistingNode(NULL),
++      _flags(0), _inHeadStyle(false)
++{
++    _headStyleText.clear();
++    _stylesheetLinks.clear();
++    _stylesheetLinksMediaConditions.clear();
++    _stopTagId = 0xFFFE;
++    // Incremental EPUB chapters must not attach their headings to the book TOC.
++    IS_FIRST_BODY = false;
++    _document->_parsing = true;
++}
++
+ 
+ bool FindNextNode( ldomNode * & node, ldomNode * root )
+ {
+@@ -16348,7 +16457,12 @@ ldomNode * ldomDocumentFragmentWriter::OnTagOpen( const lChar32 * nsname, const
+         insideTag = true;
+         baseTagMet = true;
+         if ( !baseTagReplacement.empty() ) { // with EPUBs: baseTagReplacement="DocFragment"
+-            baseElement = parent->OnTagOpen(U"", baseTagReplacement.c_str()); // start <DocFragment
++            if (existingBaseElement) {
++                baseElement = ((ldomDocumentWriter*)parent)->OnTagOpenExistingNode(existingBaseElement);
++                existingBaseElement = NULL;
++            } else {
++                baseElement = parent->OnTagOpen(U"", baseTagReplacement.c_str()); // start <DocFragment
++            }
+             lastBaseElement = baseElement;
+             if ( stylesheetLinks.length() > 0 && stylesheetLinksMediaConditions[0].empty() ) {
+                 // First <link rel="stylesheet"> has no media= condition: we can add it as an
+@@ -17778,7 +17892,14 @@ int tinyNodeCollection::getPersistenceFlags()
+ 
+ void ldomDocument::clear()
+ {
++    if (_epubProgressiveState && _epubProgressiveStateDeleter) {
++        _epubProgressiveStateDeleter(_epubProgressiveState);
++        _epubProgressiveState = NULL;
++        _epubProgressiveStateDeleter = NULL;
++    }
++    _cacheWritingDisabled = false;
+ #if BUILD_LITE!=1
++    _doc_pages = NULL;
+     clearRendBlockCache();
+     _rendered = false;
+     _urlImageMap.clear();
+@@ -18002,6 +18123,8 @@ static const char * styles_magic = "CRSTYLES";
+ /// saves changes to cache file, limited by time interval (can be called again to continue after TIMEOUT)
+ ContinuousOperationResult ldomDocument::saveChanges( CRTimerUtil & maxTime, LVDocViewCallback * progressCallback )
+ {
++    if ( _cacheWritingDisabled )
++        return CR_DONE;
+     if ( !_cacheFile )
+         return CR_DONE;
+ 
+@@ -18251,6 +18374,8 @@ ContinuousOperationResult ldomDocument::saveChanges( CRTimerUtil & maxTime, LVDo
+ /// save changes to cache file, @see loadCacheFileContent()
+ bool ldomDocument::saveChanges()
+ {
++    if ( _cacheWritingDisabled )
++        return true;
+     if ( !_cacheFile )
+         return true;
+     CRLog::debug("ldomDocument::saveChanges() - infinite");
+@@ -18581,6 +18706,8 @@ bool tinyNodeCollection::updateLoadedStyles( bool enabled )
+ ContinuousOperationResult ldomDocument::swapToCache( CRTimerUtil & maxTime )
+ {
+     CRLog::trace("ldomDocument::swapToCache entered");
++    if ( _cacheWritingDisabled )
++        return CR_DONE;
+     if ( _maperror )
+         return CR_ERROR;
+     if ( !_mapped ) {
+@@ -18610,6 +18737,8 @@ ContinuousOperationResult ldomDocument::swapToCache( CRTimerUtil & maxTime )
+ /// saves recent changes to mapped file
+ ContinuousOperationResult ldomDocument::updateMap(CRTimerUtil & maxTime, LVDocViewCallback * progressCallback)
+ {
++    if ( _cacheWritingDisabled )
++        return CR_DONE;
+     if ( !_cacheFile || !_mapped ) {
+         CRLog::info("No cache file or not mapped");
+         return CR_DONE;
